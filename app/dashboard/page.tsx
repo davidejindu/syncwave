@@ -240,11 +240,6 @@ export default function DashboardPage() {
   const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
 
   useEffect(() => {
-    // Auto-start worker
-    // fetch("/api/worker/auto-start", { credentials: "include" }).catch(() => {
-    //   console.log("Worker already running or failed to start");
-    // });
-
     // Fetch profile and jobs
     fetch("/api/me", {
       credentials: "include",
@@ -394,9 +389,6 @@ export default function DashboardPage() {
       const data = await res.json();
       setSubmitSuccess(`Job submitted! ID: ${data.jobId}`);
       setPlaylistUrl("");
-
-      // Start worker if not already running (ignore if already running)
-      //fetch("/api/worker/start", { credentials: "include" }).catch(() => {});
 
       // Refresh jobs list
       const jobsRes = await fetch("/api/jobs/list", { credentials: "include" });

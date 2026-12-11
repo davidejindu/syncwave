@@ -98,89 +98,106 @@ async function setCachedMatch(youtubeTitle, spotifyUri, spotifyName, spotifyArti
 // YOUTUBE SCRAPING
 // ============================================================
 
+// Calls the YouTube Data API and throws an error that includes YouTube's own
+// reason (e.g. quotaExceeded, ACCESS_DENIED) so it reaches the dashboard.
+async function youtubeGet(endpoint, params) {
+  const url = new URL(`https://www.googleapis.com/youtube/v3/${endpoint}`);
+  for (const [key, value] of Object.entries(params)) {
+    url.searchParams.set(key, value);
+  }
+  url.searchParams.set("key", process.env.YOUTUBE_API_KEY);
+
+  const response = await fetch(url.toString());
+
+  if (!response.ok) {
+    let reason = "";
+    try {
+      const body = await response.json();
+      const detailReason = body.error?.details?.find(d => d.reason)?.reason;
+      const errorReason = body.error?.errors?.[0]?.reason;
+      reason = [detailReason || errorReason, body.error?.message]
+        .filter(Boolean)
+        .join(" - ");
+    } catch {
+      // Body wasn't JSON; fall back to the status code only
+    }
+    throw new Error(
+      `YouTube API ${endpoint} failed (${response.status})${reason ? `: ${reason}` : ""}`
+    );
+  }
+
+  return response.json();
+}
+
 async function scrapeYouTubePlaylist(playlistUrl) {
   const playlistId = extractPlaylistId(playlistUrl);
-  
+
   if (!playlistId) {
     throw new Error("Invalid YouTube playlist URL");
   }
 
-  const API_KEY = process.env.YOUTUBE_API_KEY;
-  
-  if (!API_KEY) {
+  if (!process.env.YOUTUBE_API_KEY) {
     throw new Error("YOUTUBE_API_KEY not configured");
   }
 
-  try {
-    const playlistResponse = await fetch(
-      `https://www.googleapis.com/youtube/v3/playlists?part=snippet&id=${playlistId}&key=${API_KEY}`
+  const playlistData = await youtubeGet("playlists", {
+    part: "snippet",
+    id: playlistId,
+  });
+
+  if (!playlistData.items || playlistData.items.length === 0) {
+    throw new Error(
+      "Playlist not found or is private (Mix, Liked Videos and Watch Later playlists can't be read)"
     );
+  }
 
-    if (!playlistResponse.ok) {
-      throw new Error(`YouTube API error: ${playlistResponse.status}`);
+  const playlistTitle = playlistData.items[0].snippet.title;
+  const videos = [];
+  let nextPageToken;
+
+  do {
+    const params = {
+      part: "snippet,contentDetails",
+      playlistId,
+      maxResults: "50",
+    };
+    if (nextPageToken) {
+      params.pageToken = nextPageToken;
     }
 
-    const playlistData = await playlistResponse.json();
-    
-    if (!playlistData.items || playlistData.items.length === 0) {
-      throw new Error("Playlist not found or is private");
-    }
+    const data = await youtubeGet("playlistItems", params);
 
-    const playlistTitle = playlistData.items[0].snippet.title;
-    const videos = [];
-    let nextPageToken;
+    const videoIds = (data.items || [])
+      .map(item => item.contentDetails?.videoId)
+      .filter(Boolean);
 
-    do {
-      const url = new URL("https://www.googleapis.com/youtube/v3/playlistItems");
-      url.searchParams.set("part", "snippet,contentDetails");
-      url.searchParams.set("playlistId", playlistId);
-      url.searchParams.set("maxResults", "50");
-      url.searchParams.set("key", API_KEY);
-      
-      if (nextPageToken) {
-        url.searchParams.set("pageToken", nextPageToken);
-      }
+    if (videoIds.length > 0) {
+      const videosData = await youtubeGet("videos", {
+        part: "contentDetails,snippet",
+        id: videoIds.join(","),
+      });
 
-      const response = await fetch(url.toString());
-      
-      if (!response.ok) {
-        throw new Error(`YouTube API error: ${response.status}`);
-      }
-
-      const data = await response.json();
-      const videoIds = data.items
-        .map(item => item.contentDetails.videoId)
-        .join(",");
-
-      const videosResponse = await fetch(
-        `https://www.googleapis.com/youtube/v3/videos?part=contentDetails,snippet&id=${videoIds}&key=${API_KEY}`
-      );
-
-      const videosData = await videosResponse.json();
-
-      for (const video of videosData.items) {
+      // Deleted/private videos are simply missing from this response
+      for (const video of videosData.items || []) {
         videos.push({
           title: video.snippet.title,
           videoId: video.id,
           duration: parseISO8601Duration(video.contentDetails.duration),
         });
       }
+    }
 
-      nextPageToken = data.nextPageToken;
-    } while (nextPageToken);
+    nextPageToken = data.nextPageToken;
+  } while (nextPageToken);
 
-    return {
-      title: playlistTitle,
-      videos,
-    };
-  } catch (error) {
-    console.error("YouTube API error:", error);
-    throw new Error("Failed to fetch YouTube playlist");
-  }
+  return {
+    title: playlistTitle,
+    videos,
+  };
 }
 
 function extractPlaylistId(url) {
-  const match = url.match(/[?&]list=([^&]+)/);
+  const match = url.match(/[?&]list=([^&#]+)/);
   return match ? match[1] : null;
 }
 
@@ -318,8 +335,29 @@ async function refreshSpotifyToken(refreshToken) {
   return data;
 }
 
+// fetch() for the Spotify Web API that waits and retries when rate limited (429)
+// or on a transient 5xx, honouring Spotify's Retry-After header.
+async function spotifyFetch(url, options, maxRetries = 5) {
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetch(url, options);
+
+    const retryable = response.status === 429 || response.status >= 500;
+    if (!retryable || attempt >= maxRetries) {
+      return response;
+    }
+
+    const retryAfterSec = Number(response.headers.get("retry-after"));
+    const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+      ? retryAfterSec * 1000
+      : 1000 * 2 ** attempt;
+
+    console.warn(`Spotify ${response.status}, retrying in ${waitMs}ms (attempt ${attempt + 1}/${maxRetries})`);
+    await sleep(waitMs);
+  }
+}
+
 async function searchSpotifyTrack(query, accessToken) {
-  const response = await fetch(
+  const response = await spotifyFetch(
     `https://api.spotify.com/v1/search?q=${encodeURIComponent(query)}&type=track&limit=10`,
     {
       headers: {
@@ -329,7 +367,7 @@ async function searchSpotifyTrack(query, accessToken) {
   );
 
   if (!response.ok) {
-    throw new Error("Spotify search failed");
+    throw new Error(`Spotify search failed (${response.status})`);
   }
 
   const data = await response.json();
@@ -449,8 +487,8 @@ function levenshteinDistance(str1, str2) {
 }
 
 async function createSpotifyPlaylist(userId, name, description, accessToken) {
-  const response = await fetch(
-    `https://api.spotify.com/v1/users/${userId}/playlists`,
+  const response = await spotifyFetch(
+    `https://api.spotify.com/v1/users/${encodeURIComponent(userId)}/playlists`,
     {
       method: "POST",
       headers: {
@@ -466,7 +504,7 @@ async function createSpotifyPlaylist(userId, name, description, accessToken) {
   );
 
   if (!response.ok) {
-    throw new Error("Failed to create Spotify playlist");
+    throw new Error(`Failed to create Spotify playlist (${response.status})`);
   }
 
   const data = await response.json();
@@ -484,7 +522,7 @@ async function addTracksToPlaylist(playlistId, trackUris, accessToken) {
   }
 
   for (const chunk of chunks) {
-    const response = await fetch(
+    const response = await spotifyFetch(
       `https://api.spotify.com/v1/playlists/${playlistId}/tracks`,
       {
         method: "POST",
@@ -499,7 +537,7 @@ async function addTracksToPlaylist(playlistId, trackUris, accessToken) {
     );
 
     if (!response.ok) {
-      throw new Error("Failed to add tracks to playlist");
+      throw new Error(`Failed to add tracks to playlist (${response.status})`);
     }
   }
 }
@@ -514,6 +552,14 @@ function sleep(ms) {
 
 async function processJob(jobMessage) {
   const { jobId, spotifyUserId, playlistUrls } = jobMessage;
+
+  // SQS can deliver the same message again (e.g. after a Lambda timeout).
+  // Don't redo finished work or create a second Spotify playlist.
+  const existingJob = await getJob(jobId);
+  if (existingJob?.status === "completed" || existingJob?.status === "failed") {
+    console.log(`Job ${jobId} already ${existingJob.status}, skipping redelivery`);
+    return;
+  }
 
   await updateJob(jobId, {
     status: "processing",
@@ -540,14 +586,28 @@ async function processJob(jobMessage) {
   
   const playlistName = `${youtubePlaylist.title} (from YouTube - ${timestamp})`;
   
-  const spotifyPlaylist = await createSpotifyPlaylist(
-    spotifyUserId,
-    playlistName,
-    `Migrated from YouTube playlist: ${youtubePlaylist.title}`,
-    accessToken
-  );
+  let spotifyPlaylist;
 
-  console.log("Created Spotify playlist:", spotifyPlaylist.id);
+  if (job.spotifyPlaylistId && job.spotifyPlaylistUrl) {
+    // A previous attempt already created the playlist; reuse it
+    spotifyPlaylist = { id: job.spotifyPlaylistId, url: job.spotifyPlaylistUrl };
+    console.log("Reusing Spotify playlist from earlier attempt:", spotifyPlaylist.id);
+  } else {
+    spotifyPlaylist = await createSpotifyPlaylist(
+      spotifyUserId,
+      playlistName,
+      `Migrated from YouTube playlist: ${youtubePlaylist.title}`,
+      accessToken
+    );
+
+    await updateJob(jobId, {
+      spotifyPlaylistId: spotifyPlaylist.id,
+      spotifyPlaylistUrl: spotifyPlaylist.url,
+      updatedAt: new Date().toISOString(),
+    });
+
+    console.log("Created Spotify playlist:", spotifyPlaylist.id);
+  }
 
   const matchedTracks = [];
   const failedSongs = [];

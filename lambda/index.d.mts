@@ -17,6 +17,8 @@ export interface Job {
   createdAt: string;
   updatedAt: string;
   error?: string;
+  spotifyPlaylistId?: string;
+  spotifyPlaylistUrl?: string;
   result?: { 
     spotifyPlaylistId: string;
     spotifyPlaylistUrl: string;
