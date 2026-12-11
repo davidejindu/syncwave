@@ -40,3 +40,6 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Lambda dependencies (installed with npm install inside lambda/)
+/lambda/node_modules
