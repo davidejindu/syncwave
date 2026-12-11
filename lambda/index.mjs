@@ -1,105 +1,151 @@
+// This is the SyncWave worker. It runs on AWS Lambda, separate from the website.
+//
+// The website handles the user. It logs them in, takes the playlist link and
+// shows progress, and it has to respond quickly. This worker does the slow
+// part, which is searching Spotify for every song. That can take minutes, so it
+// can't happen inside a web request.
+//
+// The two halves never talk to each other directly. The website saves the job
+// in DynamoDB and drops a message on an SQS queue. SQS starts this Lambda with
+// that message. The worker writes its progress back to DynamoDB, and the
+// dashboard reads it from there.
+//
+// The website also imports the job database functions from this file, so both
+// halves read and write jobs the same way.
+
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, GetCommand, UpdateCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+  UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
 
-const dynamoClient = new DynamoDBClient({});
-const docClient = DynamoDBDocumentClient.from(dynamoClient);
+const JOBS_TABLE = "syncwave-jobs";
+const JOBS_BY_USER_INDEX = "spotifyUserId-createdAt-index";
+const SONG_CACHE_TABLE = "syncwave-song-cache";
 
-// ============================================================
-// DYNAMODB OPERATIONS
-// ============================================================
+// Each Spotify result gets a score out of 100. The title is worth up to 50,
+// the artist up to 30, and a matching song length up to 20.
+const TITLE_WEIGHT = 50;
+const ARTIST_WEIGHT = 30;
+
+// Anything scoring under 35 counts as not found. I'd rather leave a song out
+// than add the wrong one.
+const MIN_MATCH_SCORE = 35;
+
+// Only matches we're really sure about get saved for next time.
+const CACHE_MIN_SCORE = 70;
+
+const DEFAULT_MAX_TRACKS = 500;
+const SPOTIFY_MAX_RETRIES = 5;
+const SPOTIFY_TRACKS_PER_REQUEST = 100; // Spotify won't take more than 100 at once
+const DELAY_BETWEEN_SEARCHES_MS = 100; // a short pause so Spotify doesn't rate limit us
+
+// The document client lets us save plain JavaScript objects. AWS settings come
+// from the environment, so this works both on Lambda and locally.
+const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+
+// Jobs
+
+async function createJob(job) {
+  await docClient.send(new PutCommand({ TableName: JOBS_TABLE, Item: job }));
+}
 
 async function getJob(jobId) {
   const result = await docClient.send(
-    new GetCommand({
-      TableName: "syncwave-jobs",
-      Key: { jobId },
-    })
+    new GetCommand({ TableName: JOBS_TABLE, Key: { jobId } })
   );
-  return result.Item || null;
+  return result.Item ?? null;
 }
 
-async function updateJob(jobId, updates) {
-  const updateExpression = [];
-  const expressionAttributeValues = {};
-  const expressionAttributeNames = {};
+// Gets all of a user's jobs, newest first. The table is organized by job ID,
+// so looking jobs up by user needs a second index on the user ID.
+async function listJobsForUser(spotifyUserId) {
+  const result = await docClient.send(
+    new QueryCommand({
+      TableName: JOBS_TABLE,
+      IndexName: JOBS_BY_USER_INDEX,
+      KeyConditionExpression: "spotifyUserId = :userId",
+      ExpressionAttributeValues: { ":userId": spotifyUserId },
+      ScanIndexForward: false,
+    })
+  );
+  return result.Items ?? [];
+}
 
-  Object.entries(updates).forEach(([key, value]) => {
-    updateExpression.push(`#${key} = :${key}`);
-    expressionAttributeNames[`#${key}`] = key;
-    expressionAttributeValues[`:${key}`] = value;
-  });
+// Changes only the fields you pass in and leaves the rest of the job alone.
+async function updateJob(jobId, fields) {
+  const keys = Object.keys(fields);
 
+  // DynamoDB wants a little template like "SET #status = :status" plus what
+  // each placeholder stands for. Using placeholders also avoids problems with
+  // words DynamoDB reserves, like "status".
   await docClient.send(
     new UpdateCommand({
-      TableName: "syncwave-jobs",
+      TableName: JOBS_TABLE,
       Key: { jobId },
-      UpdateExpression: `SET ${updateExpression.join(", ")}`,
-      ExpressionAttributeNames: expressionAttributeNames,
-      ExpressionAttributeValues: expressionAttributeValues,
+      UpdateExpression: "SET " + keys.map(key => `#${key} = :${key}`).join(", "),
+      ExpressionAttributeNames: Object.fromEntries(keys.map(key => [`#${key}`, key])),
+      ExpressionAttributeValues: Object.fromEntries(keys.map(key => [`:${key}`, fields[key]])),
     })
   );
 }
 
-async function createJob(job) {
-  await docClient.send(
-    new PutCommand({
-      TableName: "syncwave-jobs",
-      Item: job,
-    })
-  );
+// Updates the progress bar text and percentage the dashboard shows.
+async function setProgress(jobId, step, percent) {
+  await updateJob(jobId, {
+    status: "processing",
+    progress: { step, percent },
+    updatedAt: new Date().toISOString(),
+  });
 }
 
-// ============================================================
-// CACHE OPERATIONS
-// ============================================================
+// Song cache
+
+// The cache remembers which Spotify track a YouTube title matched, so popular
+// songs don't need to be searched again in later migrations.
 
 async function getCachedMatch(youtubeTitle) {
   try {
     const result = await docClient.send(
       new GetCommand({
-        TableName: "syncwave-song-cache",
+        TableName: SONG_CACHE_TABLE,
         Key: { youtubeTitle: youtubeTitle.toLowerCase() },
       })
     );
-
-    if (result.Item) {
-      console.log(`✓ Cache hit: ${youtubeTitle}`);
-      return result.Item.spotifyUri;
-    }
-    
-    return null;
+    return result.Item?.spotifyUri ?? null;
   } catch (error) {
-    console.error("Cache get error:", error);
+    // The cache is just a speed-up. If it breaks we search Spotify like normal.
+    console.error("Cache read failed:", error);
     return null;
   }
 }
 
-async function setCachedMatch(youtubeTitle, spotifyUri, spotifyName, spotifyArtists) {
+async function setCachedMatch(youtubeTitle, track) {
   try {
     await docClient.send(
       new PutCommand({
-        TableName: "syncwave-song-cache",
+        TableName: SONG_CACHE_TABLE,
         Item: {
           youtubeTitle: youtubeTitle.toLowerCase(),
-          spotifyUri,
-          spotifyName,
-          spotifyArtists,
+          spotifyUri: track.uri,
+          spotifyName: track.name,
+          spotifyArtists: track.artists,
           cachedAt: new Date().toISOString(),
         },
       })
     );
-    console.log(`✓ Cached: ${youtubeTitle} → ${spotifyName}`);
   } catch (error) {
-    console.error("Cache set error:", error);
+    // Same idea here, a failed cache write shouldn't fail the whole job.
+    console.error("Cache write failed:", error);
   }
 }
 
-// ============================================================
-// YOUTUBE SCRAPING
-// ============================================================
+// YouTube
 
-// Calls the YouTube Data API and throws an error that includes YouTube's own
-// reason (e.g. quotaExceeded, ACCESS_DENIED) so it reaches the dashboard.
+// Every YouTube request goes through here so errors are handled the same way.
 async function youtubeGet(endpoint, params) {
   const url = new URL(`https://www.googleapis.com/youtube/v3/${endpoint}`);
   for (const [key, value] of Object.entries(params)) {
@@ -107,19 +153,20 @@ async function youtubeGet(endpoint, params) {
   }
   url.searchParams.set("key", process.env.YOUTUBE_API_KEY);
 
-  const response = await fetch(url.toString());
+  const response = await fetch(url);
 
   if (!response.ok) {
+    // YouTube explains what went wrong in the response body, like
+    // quotaExceeded or ACCESS_DENIED. We put that in the error message so
+    // the dashboard shows the real reason instead of a vague one.
     let reason = "";
     try {
       const body = await response.json();
-      const detailReason = body.error?.details?.find(d => d.reason)?.reason;
-      const errorReason = body.error?.errors?.[0]?.reason;
-      reason = [detailReason || errorReason, body.error?.message]
-        .filter(Boolean)
-        .join(" - ");
+      const code = body.error?.details?.find(d => d.reason)?.reason
+        ?? body.error?.errors?.[0]?.reason;
+      reason = [code, body.error?.message].filter(Boolean).join(" - ");
     } catch {
-      // Body wasn't JSON; fall back to the status code only
+      // The body wasn't JSON, so we just report the status code.
     }
     throw new Error(
       `YouTube API ${endpoint} failed (${response.status})${reason ? `: ${reason}` : ""}`
@@ -129,56 +176,52 @@ async function youtubeGet(endpoint, params) {
   return response.json();
 }
 
-async function scrapeYouTubePlaylist(playlistUrl) {
+// Reads a whole playlist and returns its title plus every video's title and length.
+async function fetchYouTubePlaylist(playlistUrl) {
   const playlistId = extractPlaylistId(playlistUrl);
-
   if (!playlistId) {
     throw new Error("Invalid YouTube playlist URL");
   }
-
   if (!process.env.YOUTUBE_API_KEY) {
     throw new Error("YOUTUBE_API_KEY not configured");
   }
 
-  const playlistData = await youtubeGet("playlists", {
-    part: "snippet",
-    id: playlistId,
-  });
+  // First get the playlist itself, mainly for its name.
+  const playlistData = await youtubeGet("playlists", { part: "snippet", id: playlistId });
 
-  if (!playlistData.items || playlistData.items.length === 0) {
+  // Private playlists come back empty. So do Mix, Liked Videos and Watch
+  // Later, because those can't be read with an API key.
+  if (!playlistData.items?.length) {
     throw new Error(
       "Playlist not found or is private (Mix, Liked Videos and Watch Later playlists can't be read)"
     );
   }
 
-  const playlistTitle = playlistData.items[0].snippet.title;
   const videos = [];
-  let nextPageToken;
+  let pageToken;
 
+  // YouTube gives us the videos 50 at a time. Each page only has video IDs,
+  // so we make a second request for those videos' titles and lengths. When
+  // there's no next page token we've reached the end.
   do {
-    const params = {
-      part: "snippet,contentDetails",
-      playlistId,
-      maxResults: "50",
-    };
-    if (nextPageToken) {
-      params.pageToken = nextPageToken;
+    const params = { part: "contentDetails", playlistId, maxResults: "50" };
+    if (pageToken) {
+      params.pageToken = pageToken;
     }
+    const page = await youtubeGet("playlistItems", params);
 
-    const data = await youtubeGet("playlistItems", params);
-
-    const videoIds = (data.items || [])
+    const videoIds = (page.items ?? [])
       .map(item => item.contentDetails?.videoId)
       .filter(Boolean);
 
     if (videoIds.length > 0) {
-      const videosData = await youtubeGet("videos", {
+      const details = await youtubeGet("videos", {
         part: "contentDetails,snippet",
         id: videoIds.join(","),
       });
 
-      // Deleted/private videos are simply missing from this response
-      for (const video of videosData.items || []) {
+      // Deleted and private videos just don't show up here, so they get skipped.
+      for (const video of details.items ?? []) {
         videos.push({
           title: video.snippet.title,
           videoId: video.id,
@@ -187,320 +230,161 @@ async function scrapeYouTubePlaylist(playlistUrl) {
       }
     }
 
-    nextPageToken = data.nextPageToken;
-  } while (nextPageToken);
+    pageToken = page.nextPageToken;
+  } while (pageToken);
 
-  return {
-    title: playlistTitle,
-    videos,
-  };
+  return { title: playlistData.items[0].snippet.title, videos };
 }
 
+// Pulls the playlist ID out of a link. For "youtube.com/playlist?list=PL123&si=abc"
+// that's "PL123".
 function extractPlaylistId(url) {
   const match = url.match(/[?&]list=([^&#]+)/);
   return match ? match[1] : null;
 }
 
+// YouTube writes lengths like "PT3M45S", which means 3 minutes 45 seconds.
+// This turns that into plain seconds.
 function parseISO8601Duration(duration) {
   const match = duration.match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
-  
   if (!match) return 0;
-  
-  const hours = parseInt(match[1] || "0");
-  const minutes = parseInt(match[2] || "0");
-  const seconds = parseInt(match[3] || "0");
-  
+
+  const [hours, minutes, seconds] = match.slice(1).map(n => parseInt(n ?? "0", 10));
   return hours * 3600 + minutes * 60 + seconds;
 }
 
-// ============================================================
-// NORMALIZATION
-// ============================================================
+// Cleaning up titles
 
-function normalizeYouTubeTitle(title) {
-  let cleaned = title
-    .replace(/\(official video\)/gi, "")
-    .replace(/\[official video\]/gi, "")
-    .replace(/\(official audio\)/gi, "")
-    .replace(/\[official audio\]/gi, "")
-    .replace(/\(lyrics\)/gi, "")
-    .replace(/\[lyrics\]/gi, "")
-    .replace(/\(official music video\)/gi, "")
-    .replace(/\(official 4k video\)/gi, "")
-    .replace(/\[official music video\]/gi, "")
-    .replace(/\(official lyric video\)/gi, "")
-    .replace(/\[official lyric video\]/gi, "")
-    .replace(/\(audio\)/gi, "")
-    .replace(/\[audio\]/gi, "")
-    .replace(/\(hd\)/gi, "")
-    .replace(/\[hd\]/gi, "")
-    .replace(/\(4k\)/gi, "")
-    .replace(/\[4k\]/gi, "")
-    .replace(/\(visualizer\)/gi, "")
-    .replace(/\[visualizer\]/gi, "")
-    .replace(/\(visualiser\)/gi, "")
-    .replace(/\[visualiser\]/gi, "")
-    .replace(/\(lyric video\)/gi, "")
-    .replace(/\[lyric video\]/gi, "")
-    .replace(/\(music video\)/gi, "")
-    .replace(/\[music video\]/gi, "")
-    .replace(/\(video\)/gi, "")
-    .replace(/\[video\]/gi, "")
-    .replace(/\(explicit\)/gi, "")
-    .replace(/\[explicit\]/gi, "")
-    .replace(/\(clean\)/gi, "")
-    .replace(/\[clean\]/gi, "")
-    .replace(/\(radio edit\)/gi, "")
-    .replace(/\[radio edit\)/gi, "")
-    .replace(/\(remix\)/gi, "")
-    .replace(/\[remix\]/gi, "")
-    .replace(/\(remaster\)/gi, "")
-    .replace(/\[remaster\]/gi, "")
-    .replace(/\(remastered\)/gi, "")
-    .replace(/\[remastered\]/gi, "")
-    .replace(/\(live\)/gi, "")
-    .replace(/\[live\]/gi, "")
-    .replace(/\(acoustic\)/gi, "")
-    .replace(/\[acoustic\]/gi, "")
-    .replace(/\(cover\)/gi, "")
-    .replace(/\[cover\]/gi, "")
-    .replace(/\(slowed\)/gi, "")
-    .replace(/\[slowed\]/gi, "")
-    .replace(/\(reverb\)/gi, "")
-    .replace(/\[reverb\]/gi, "")
-    .replace(/\(8d audio\)/gi, "")
-    .replace(/\[8d audio\]/gi, "")
-    .replace(/\(nightcore\)/gi, "")
-    .replace(/\[nightcore\]/gi, "")
-    .replace(/\(sped up\)/gi, "")
-    .replace(/\[sped up\]/gi, "")
-    .replace(/\(slowed \+ reverb\)/gi, "")
-    .replace(/\[slowed \+ reverb\]/gi, "")
-    .replace(/\(prod\. by.*?\)/gi, "")
-    .replace(/\[prod\. by.*?\]/gi, "")
-    .replace(/\(ft\..*?\)/gi, "")
-    .replace(/\[ft\..*?\]/gi, "")
-    .replace(/\(feat\..*?\)/gi, "")
-    .replace(/\[feat\..*?\]/gi, "")
-    .replace(/\(featuring.*?\)/gi, "")
-    .replace(/\[featuring.*?\]/gi, "")
+// Extra labels people put in video titles that aren't part of the song name,
+// like "(Official Video)" or "[Lyrics]".
+const TITLE_LABELS = [
+  "official video", "official audio", "official music video", "official 4k video",
+  "official lyric video", "lyric video", "music video", "video", "audio", "lyrics",
+  "hd", "4k", "visualizer", "visualiser", "explicit", "clean", "radio edit",
+  "remix", "remaster", "remastered", "live", "acoustic", "cover",
+  "slowed", "reverb", "slowed + reverb", "sped up", "8d audio", "nightcore",
+];
+
+// Some labels contain characters that mean something special in a regex, like
+// the plus in "slowed + reverb". This makes them match as normal text.
+const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Matches any of the labels above when they're inside round or square brackets.
+const LABEL_PATTERN = new RegExp(
+  `[(\\[](?:${TITLE_LABELS.map(escapeRegExp).join("|")})[)\\]]`,
+  "gi"
+);
+
+// Matches credits like "(feat. Drake)" or "[prod. by Metro Boomin]".
+const CREDIT_PATTERN = /[(\[](?:ft\.|feat\.|featuring|prod\. by)[^)\]]*[)\]]/gi;
+
+// Most music videos are titled "Artist - Song". These are the dashes and
+// dividers people actually use between the two.
+const ARTIST_SEPARATORS = [" - ", " – ", " — ", ": ", " | "];
+
+// Turns a messy video title into a clean artist and song name to search with.
+// "Drake - God's Plan (Official Video)" becomes artist "Drake" and title "God's Plan".
+function normalizeYouTubeTitle(originalTitle) {
+  const cleaned = originalTitle
+    .replace(LABEL_PATTERN, "")
+    .replace(CREDIT_PATTERN, "")
     .replace(/\s+/g, " ")
     .trim();
 
-  const separators = [" - ", " – ", ": ", " | ", " — "];
-  
-  for (const sep of separators) {
-    if (cleaned.includes(sep)) {
-      const [artist, ...titleParts] = cleaned.split(sep);
-      return {
-        artist: artist.trim(),
-        title: titleParts.join(sep).trim(),
-        originalTitle: title,
-      };
+  // Whatever comes before the first divider is the artist. If the song name
+  // itself has a divider in it, we join those pieces back together.
+  for (const separator of ARTIST_SEPARATORS) {
+    if (cleaned.includes(separator)) {
+      const [artist, ...rest] = cleaned.split(separator);
+      return { artist: artist.trim(), title: rest.join(separator).trim(), originalTitle };
     }
   }
 
-  return {
-    title: cleaned,
-    artist: "",
-    originalTitle: title,
-  };
+  // No divider means we don't know the artist, so we search by title only.
+  return { artist: "", title: cleaned, originalTitle };
 }
 
-// ============================================================
-// SPOTIFY OPERATIONS
-// ============================================================
+// Spotify
 
+// Spotify access tokens only last an hour. The refresh token we saved at login
+// gets us a new one. The website uses this too.
 async function refreshSpotifyToken(refreshToken) {
-  const res = await fetch("https://accounts.spotify.com/api/token", {
+  // Spotify knows it's our app from the client ID and secret, sent together.
+  const credentials = Buffer.from(
+    `${process.env.SPOTIFY_CLIENT_ID}:${process.env.SPOTIFY_CLIENT_SECRET}`
+  ).toString("base64");
+
+  const response = await fetch("https://accounts.spotify.com/api/token", {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
-      Authorization: "Basic " + Buffer.from(
-        `${process.env.SPOTIFY_CLIENT_ID}:${process.env.SPOTIFY_CLIENT_SECRET}`
-      ).toString("base64"),
+      Authorization: `Basic ${credentials}`,
     },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: refreshToken,
-    }),
+    body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken }),
   });
 
-  const data = await res.json();
-
-  if (!res.ok) {
-    throw new Error("Failed to refresh Spotify token");
+  if (!response.ok) {
+    throw new Error(`Failed to refresh Spotify token (${response.status})`);
   }
 
-  return data;
+  return response.json();
 }
 
-// fetch() for the Spotify Web API that waits and retries when rate limited (429)
-// or on a transient 5xx, honouring Spotify's Retry-After header.
-async function spotifyFetch(url, options, maxRetries = 5) {
-  for (let attempt = 0; ; attempt++) {
-    const response = await fetch(url, options);
+// Every Spotify request goes through here. If Spotify says we're going too
+// fast, or has a temporary problem on its end, we wait and try again.
+async function spotifyFetch(url, accessToken, options = {}) {
+  const request = {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+  };
 
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetch(url, request);
+
+    // 429 means slow down, and anything in the 500s is Spotify's own problem.
+    // Anything else, good or bad, goes straight back to the caller.
     const retryable = response.status === 429 || response.status >= 500;
-    if (!retryable || attempt >= maxRetries) {
+    if (!retryable || attempt >= SPOTIFY_MAX_RETRIES) {
       return response;
     }
 
-    const retryAfterSec = Number(response.headers.get("retry-after"));
-    const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
-      ? retryAfterSec * 1000
-      : 1000 * 2 ** attempt;
+    // Spotify usually tells us how many seconds to wait. If it doesn't, we
+    // wait a little longer each time, 1 second, then 2, then 4 and so on.
+    const retryAfterSeconds = Number(response.headers.get("retry-after"));
+    const waitMs = retryAfterSeconds > 0 ? retryAfterSeconds * 1000 : 1000 * 2 ** attempt;
 
-    console.warn(`Spotify ${response.status}, retrying in ${waitMs}ms (attempt ${attempt + 1}/${maxRetries})`);
+    console.warn(`Spotify returned ${response.status}, retrying in ${waitMs}ms`);
     await sleep(waitMs);
   }
 }
 
-async function searchSpotifyTrack(query, accessToken) {
-  const response = await spotifyFetch(
-    `https://api.spotify.com/v1/search?q=${encodeURIComponent(query)}&type=track&limit=10`,
-    {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-      },
-    }
-  );
+// Searches Spotify and returns the top 10 tracks, keeping only what we need to compare them.
+async function searchSpotifyTracks(query, accessToken) {
+  const params = new URLSearchParams({ q: query, type: "track", limit: "10" });
+  const response = await spotifyFetch(`https://api.spotify.com/v1/search?${params}`, accessToken);
 
   if (!response.ok) {
     throw new Error(`Spotify search failed (${response.status})`);
   }
 
   const data = await response.json();
-  
+
   return data.tracks.items.map(track => ({
-    id: track.id,
     name: track.name,
-    artists: track.artists.map(a => a.name),
-    duration_ms: track.duration_ms,
+    artists: track.artists.map(artist => artist.name),
+    durationSeconds: track.duration_ms / 1000,
     uri: track.uri,
   }));
 }
 
-function matchTrack(ytTitle, ytArtist, ytDuration, spotifyResults) {
-  if (spotifyResults.length === 0) {
-    return {
-      spotifyTrack: null,
-      confidence: 0,
-      reason: "No Spotify results found",
-    };
-  }
-
-  const scored = spotifyResults.map(track => {
-    let score = 0;
-
-    const titleSimilarity = stringSimilarity(
-      ytTitle.toLowerCase(),
-      track.name.toLowerCase()
-    );
-    score += titleSimilarity * 50;
-
-    if (ytArtist) {
-      const artistSimilarity = Math.max(
-        ...track.artists.map(artist =>
-          stringSimilarity(ytArtist.toLowerCase(), artist.toLowerCase())
-        )
-      );
-      score += artistSimilarity * 30;
-    }
-
-    const ytDurationSec = ytDuration;
-    const spotifyDurationSec = track.duration_ms / 1000;
-    const durationDiff = Math.abs(ytDurationSec - spotifyDurationSec);
-    
-    if (durationDiff <= 2) {
-      score += 20;
-    } else if (durationDiff <= 5) {
-      score += 15;
-    } else if (durationDiff <= 10) {
-      score += 10;
-    } else if (durationDiff <= 30) {
-      score += 5;
-    }
-
-    return { track, score };
-  });
-
-  scored.sort((a, b) => b.score - a.score);
-  const best = scored[0];
-
-  if (best.score >= 70) {
-    return {
-      spotifyTrack: best.track,
-      confidence: best.score,
-    };
-  } else if (best.score >= 35) {
-    return {
-      spotifyTrack: best.track,
-      confidence: best.score,
-      reason: "Low confidence match",
-    };
-  } else {
-    return {
-      spotifyTrack: null,
-      confidence: best.score,
-      reason: "No confident match found",
-    };
-  }
-}
-
-function stringSimilarity(str1, str2) {
-  const longer = str1.length > str2.length ? str1 : str2;
-  const shorter = str1.length > str2.length ? str2 : str1;
-  
-  if (longer.length === 0) return 1.0;
-  
-  const editDistance = levenshteinDistance(longer, shorter);
-  return (longer.length - editDistance) / longer.length;
-}
-
-function levenshteinDistance(str1, str2) {
-  const matrix = [];
-
-  for (let i = 0; i <= str2.length; i++) {
-    matrix[i] = [i];
-  }
-
-  for (let j = 0; j <= str1.length; j++) {
-    matrix[0][j] = j;
-  }
-
-  for (let i = 1; i <= str2.length; i++) {
-    for (let j = 1; j <= str1.length; j++) {
-      if (str2.charAt(i - 1) === str1.charAt(j - 1)) {
-        matrix[i][j] = matrix[i - 1][j - 1];
-      } else {
-        matrix[i][j] = Math.min(
-          matrix[i - 1][j - 1] + 1,
-          matrix[i][j - 1] + 1,
-          matrix[i - 1][j] + 1
-        );
-      }
-    }
-  }
-
-  return matrix[str2.length][str1.length];
-}
-
-async function createSpotifyPlaylist(userId, name, description, accessToken) {
+async function createSpotifyPlaylist(userId, name, description, isPublic, accessToken) {
   const response = await spotifyFetch(
     `https://api.spotify.com/v1/users/${encodeURIComponent(userId)}/playlists`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        name,
-        description,
-        public: false,
-      }),
-    }
+    accessToken,
+    { method: "POST", body: JSON.stringify({ name, description, public: isPublic }) }
   );
 
   if (!response.ok) {
@@ -508,31 +392,18 @@ async function createSpotifyPlaylist(userId, name, description, accessToken) {
   }
 
   const data = await response.json();
-
-  return {
-    id: data.id,
-    url: data.external_urls.spotify,
-  };
+  return { id: data.id, url: data.external_urls.spotify };
 }
 
+// Adds the songs 100 at a time, since that's the most Spotify allows per request.
 async function addTracksToPlaylist(playlistId, trackUris, accessToken) {
-  const chunks = [];
-  for (let i = 0; i < trackUris.length; i += 100) {
-    chunks.push(trackUris.slice(i, i + 100));
-  }
-
-  for (const chunk of chunks) {
+  for (let i = 0; i < trackUris.length; i += SPOTIFY_TRACKS_PER_REQUEST) {
     const response = await spotifyFetch(
       `https://api.spotify.com/v1/playlists/${playlistId}/tracks`,
+      accessToken,
       {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          uris: chunk,
-        }),
+        body: JSON.stringify({ uris: trackUris.slice(i, i + SPOTIFY_TRACKS_PER_REQUEST) }),
       }
     );
 
@@ -542,155 +413,190 @@ async function addTracksToPlaylist(playlistId, trackUris, accessToken) {
   }
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+// Matching
+
+// Scores every Spotify result against the YouTube song and keeps the best one.
+// If even the best one scores too low, we say the song wasn't found.
+function matchTrack(song, durationSeconds, candidates) {
+  let best = { track: null, score: 0 };
+
+  for (const candidate of candidates) {
+    let score = similarity(song.title, candidate.name) * TITLE_WEIGHT;
+
+    // We can only score the artist if the YouTube title had one. Some songs
+    // have several artists, so we use whichever one is closest.
+    if (song.artist && candidate.artists.length > 0) {
+      const artistScores = candidate.artists.map(name => similarity(song.artist, name));
+      score += Math.max(...artistScores) * ARTIST_WEIGHT;
+    }
+
+    score += durationScore(Math.abs(durationSeconds - candidate.durationSeconds));
+
+    if (score > best.score) {
+      best = { track: candidate, score };
+    }
+  }
+
+  return best.score >= MIN_MATCH_SCORE ? best : { track: null, score: best.score };
 }
 
-// ============================================================
-// MAIN PROCESSING LOGIC
-// ============================================================
+// The closer the lengths, the more points. Music videos often have an intro
+// or outro, so we allow some difference before giving zero.
+function durationScore(differenceSeconds) {
+  if (differenceSeconds <= 2) return 20;
+  if (differenceSeconds <= 5) return 15;
+  if (differenceSeconds <= 10) return 10;
+  if (differenceSeconds <= 30) return 5;
+  return 0;
+}
 
+// How alike two strings are, from 0 to 1, ignoring capital letters.
+// "gods plan" and "god's plan" are one character apart, so they score 0.9.
+function similarity(a, b) {
+  a = a.toLowerCase();
+  b = b.toLowerCase();
+  const longerLength = Math.max(a.length, b.length);
+  if (longerLength === 0) return 1;
+  return (longerLength - levenshteinDistance(a, b)) / longerLength;
+}
+
+// Counts the fewest single-letter changes to turn one string into the other,
+// where a change is adding, removing or swapping a letter.
+// It fills in a grid row by row, and only keeps the last row to save memory.
+function levenshteinDistance(a, b) {
+  let previousRow = Array.from({ length: b.length + 1 }, (_, j) => j);
+
+  for (let i = 1; i <= a.length; i++) {
+    const currentRow = [i];
+    for (let j = 1; j <= b.length; j++) {
+      const replaceCost = a[i - 1] === b[j - 1] ? 0 : 1;
+      currentRow[j] = Math.min(
+        previousRow[j - 1] + replaceCost, // swap the letter, or keep it if it's the same
+        previousRow[j] + 1, // remove a letter
+        currentRow[j - 1] + 1 // add a letter
+      );
+    }
+    previousRow = currentRow;
+  }
+
+  return previousRow[b.length];
+}
+
+// Finds the Spotify version of one YouTube video, or returns null if there's
+// no good match.
+async function findSpotifyTrack(video, accessToken) {
+  // If we've matched this exact title before, skip the search.
+  const cachedUri = await getCachedMatch(video.title);
+  if (cachedUri) {
+    return { uri: cachedUri, fromCache: true };
+  }
+
+  const song = normalizeYouTubeTitle(video.title);
+  const query = song.artist ? `${song.title} ${song.artist}` : song.title;
+  const candidates = await searchSpotifyTracks(query, accessToken);
+  await sleep(DELAY_BETWEEN_SEARCHES_MS);
+
+  const { track, score } = matchTrack(song, video.duration, candidates);
+  if (!track) {
+    console.log(`No match: "${video.title}" (best score ${score.toFixed(0)})`);
+    return null;
+  }
+
+  // Only save matches we're confident in, so a wrong guess doesn't get reused.
+  if (score >= CACHE_MIN_SCORE) {
+    await setCachedMatch(video.title, track);
+  }
+
+  return { uri: track.uri, fromCache: false };
+}
+
+// Running a job
+
+// Runs one migration from start to finish. If anything in here throws, the
+// handler at the bottom catches it and marks the job as failed.
 async function processJob(jobMessage) {
-  const { jobId, spotifyUserId, playlistUrls } = jobMessage;
+  const { jobId, spotifyUserId, playlistUrls, options = {} } = jobMessage;
 
-  // SQS can deliver the same message again (e.g. after a Lambda timeout).
-  // Don't redo finished work or create a second Spotify playlist.
-  const existingJob = await getJob(jobId);
-  if (existingJob?.status === "completed" || existingJob?.status === "failed") {
-    console.log(`Job ${jobId} already ${existingJob.status}, skipping redelivery`);
+  // Load the job the website saved when the user hit submit.
+  const job = await getJob(jobId);
+  if (!job) {
+    throw new Error("Job not found");
+  }
+
+  // SQS can occasionally deliver the same job twice, for example after a
+  // timeout. If it's already done, there's nothing to do.
+  if (job.status === "completed" || job.status === "failed") {
+    console.log(`Job ${jobId} is already ${job.status}, skipping`);
     return;
   }
 
-  await updateJob(jobId, {
-    status: "processing",
-    progress: { step: "scraping YouTube", percent: 10 },
-    updatedAt: new Date().toISOString(),
-  });
-
-  const youtubePlaylist = await scrapeYouTubePlaylist(playlistUrls[0]);
-  console.log(`Found ${youtubePlaylist.videos.length} videos`);
-
-  const job = await getJob(jobId);
-  
-  if (!job || !job.spotifyRefreshToken) {
-    throw new Error("Job not found or missing Spotify credentials");
+  if (!job.spotifyRefreshToken) {
+    throw new Error("Job is missing Spotify credentials");
   }
 
-  const tokens = await refreshSpotifyToken(job.spotifyRefreshToken);
-  const accessToken = tokens.access_token;
+  // Read the YouTube playlist.
+  await setProgress(jobId, "reading YouTube playlist", 5);
 
-  const timestamp = new Date().toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-  });
-  
-  const playlistName = `${youtubePlaylist.title} (from YouTube - ${timestamp})`;
-  
+  const youtubePlaylist = await fetchYouTubePlaylist(playlistUrls[0]);
+  const videos = youtubePlaylist.videos.slice(0, options.maxTracksPerPlaylist ?? DEFAULT_MAX_TRACKS);
+  console.log(`Job ${jobId}: ${videos.length} videos in "${youtubePlaylist.title}"`);
+
+  // The worker isn't running in the user's browser, so it has no login cookies.
+  // It uses the refresh token saved on the job to act for the user.
+  const { access_token: accessToken } = await refreshSpotifyToken(job.spotifyRefreshToken);
+
+  // The new playlist gets a name like "Road Trip (from YouTube - Dec 10)".
+  const today = new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  const playlistName = `${youtubePlaylist.title} (from YouTube - ${today})`;
+
+  // If this job ran before and crashed partway through, the playlist already
+  // exists. Reuse it so the user doesn't end up with two.
   let spotifyPlaylist;
-
   if (job.spotifyPlaylistId && job.spotifyPlaylistUrl) {
-    // A previous attempt already created the playlist; reuse it
     spotifyPlaylist = { id: job.spotifyPlaylistId, url: job.spotifyPlaylistUrl };
-    console.log("Reusing Spotify playlist from earlier attempt:", spotifyPlaylist.id);
   } else {
     spotifyPlaylist = await createSpotifyPlaylist(
       spotifyUserId,
       playlistName,
       `Migrated from YouTube playlist: ${youtubePlaylist.title}`,
+      options.visibility === "public",
       accessToken
     );
 
+    // Save it right away, so a retry after a crash can find it.
     await updateJob(jobId, {
       spotifyPlaylistId: spotifyPlaylist.id,
       spotifyPlaylistUrl: spotifyPlaylist.url,
-      updatedAt: new Date().toISOString(),
     });
-
-    console.log("Created Spotify playlist:", spotifyPlaylist.id);
   }
 
-  const matchedTracks = [];
-  const failedSongs = [];
+  // Now go through the videos one at a time and find each one on Spotify.
+  const matchedUris = [];
+  const unmatchedTitles = [];
   let cacheHits = 0;
-  let spotifyApiCalls = 0;
 
-  for (let i = 0; i < youtubePlaylist.videos.length; i++) {
-    const video = youtubePlaylist.videos[i];
-    const percent = 10 + Math.floor((i / youtubePlaylist.videos.length) * 80);
+  for (const [i, video] of videos.entries()) {
+    // Matching fills the progress bar from 10% to 90%.
+    const percent = 10 + Math.floor((i / videos.length) * 80);
+    await setProgress(jobId, `matching songs (${i + 1}/${videos.length})`, percent);
 
-    await updateJob(jobId, {
-      status: "processing",
-      progress: {
-        step: `matching songs (${i + 1}/${youtubePlaylist.videos.length})`,
-        percent,
-      },
-      updatedAt: new Date().toISOString(),
-    });
-
-    const cachedUri = await getCachedMatch(video.title);
-    
-    if (cachedUri) {
-      matchedTracks.push(cachedUri);
-      cacheHits++;
-      console.log(`✓ Cache hit: ${video.title}`);
-      continue;
-    }
-
-    const normalized = normalizeYouTubeTitle(video.title);
-    
-    const query = normalized.artist
-      ? `${normalized.title} ${normalized.artist}`
-      : normalized.title;
-    
-    const searchResults = await searchSpotifyTrack(query, accessToken);
-    spotifyApiCalls++;
-    
-    const match = matchTrack(
-      normalized.title,
-      normalized.artist,
-      video.duration,
-      searchResults
-    );
-
-    console.log(`Match result:`, {
-      hasTrack: !!match.spotifyTrack,
-      confidence: match.confidence,
-      reason: match.reason
-    });
-
-    if (match.spotifyTrack && match.confidence >= 35) {
-      matchedTracks.push(match.spotifyTrack.uri);
-      
-      await setCachedMatch(
-        video.title,
-        match.spotifyTrack.uri,
-        match.spotifyTrack.name,
-        match.spotifyTrack.artists
-      );
-      
-      console.log(`✓ Matched: ${video.title} → ${match.spotifyTrack.name}`);
+    const match = await findSpotifyTrack(video, accessToken);
+    if (match) {
+      matchedUris.push(match.uri);
+      if (match.fromCache) cacheHits++;
     } else {
-      failedSongs.push(video.title);
-      console.log(`✗ Failed: ${video.title} (confidence: ${match.confidence})`);
+      unmatchedTitles.push(video.title);
     }
-
-    await sleep(100);
   }
 
-  const totalAttempts = cacheHits + spotifyApiCalls;
-  const reduction = totalAttempts > 0 
-    ? Math.round((cacheHits / totalAttempts) * 100) 
-    : 0;
-    
-  console.log(`\n📊 Cache Performance:`);
-  console.log(`   Cache hits: ${cacheHits}`);
-  console.log(`   Spotify API calls: ${spotifyApiCalls}`);
-  console.log(`   API call reduction: ${reduction}%`);
-
-  if (matchedTracks.length > 0) {
-    await addTracksToPlaylist(spotifyPlaylist.id, matchedTracks, accessToken);
+  // Add everything we found to the playlist.
+  if (matchedUris.length > 0) {
+    await setProgress(jobId, "adding songs to Spotify", 90);
+    await addTracksToPlaylist(spotifyPlaylist.id, matchedUris, accessToken);
   }
 
+  // Save the results so the dashboard can show them, including the songs we
+  // couldn't find.
   await updateJob(jobId, {
     status: "completed",
     progress: { step: "done", percent: 100 },
@@ -698,35 +604,41 @@ async function processJob(jobMessage) {
       spotifyPlaylistId: spotifyPlaylist.id,
       spotifyPlaylistUrl: spotifyPlaylist.url,
       spotifyPlaylistName: playlistName,
-      matched: matchedTracks.length,
-      failed: failedSongs.length,
-      failedSongs,
+      matched: matchedUris.length,
+      failed: unmatchedTitles.length,
+      failedSongs: unmatchedTitles,
     },
     updatedAt: new Date().toISOString(),
   });
 
-  console.log(`Complete: ${matchedTracks.length}/${youtubePlaylist.videos.length} matched`);
+  console.log(
+    `Job ${jobId} done: ${matchedUris.length}/${videos.length} matched, ${cacheHits} from cache`
+  );
 }
 
-// ============================================================
-// LAMBDA HANDLER (Entry Point)
-// ============================================================
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
+// Lambda entry point
+
+// AWS calls this whenever a job arrives on the queue.
 async function handler(event) {
-  console.log("🚀 Lambda triggered");
-  console.log("Event:", JSON.stringify(event, null, 2));
-
-  // SQS sends messages in event.Records array
   for (const record of event.Records) {
+    // The message body is the job the website sent from app/lib/sqs.ts.
     const jobMessage = JSON.parse(record.body);
-    console.log("📋 Processing job:", jobMessage.jobId);
+    console.log(`Processing job ${jobMessage.jobId}`);
 
     try {
       await processJob(jobMessage);
-      console.log("✅ Job completed:", jobMessage.jobId);
     } catch (error) {
-      console.error("❌ Job failed:", jobMessage.jobId, error);
-      
+      // Save the reason on the job so the user sees it on the dashboard.
+      //
+      // We don't throw the error again on purpose. That tells SQS the job was
+      // handled, so it won't retry it. Most failures, like a bad link or a
+      // private playlist, would just fail again anyway. If the worker actually
+      // crashes or times out, SQS does retry, up to 3 times.
+      console.error(`Job ${jobMessage.jobId} failed:`, error);
       await updateJob(jobMessage.jobId, {
         status: "failed",
         error: error.message || "Unknown error",
@@ -734,26 +646,17 @@ async function handler(event) {
       });
     }
   }
-
-  return {
-    statusCode: 200,
-    body: JSON.stringify({ message: "Processing complete" })
-  };
 }
 
+// The website uses the job functions and refreshSpotifyToken. AWS calls handler.
 export {
-  getJob,
   createJob,
+  getJob,
+  listJobsForUser,
   updateJob,
-  getCachedMatch,
-  setCachedMatch,
-  scrapeYouTubePlaylist,
-  normalizeYouTubeTitle,
   refreshSpotifyToken,
-  searchSpotifyTrack,
+  normalizeYouTubeTitle,
   matchTrack,
-  createSpotifyPlaylist,
-  addTracksToPlaylist,
   processJob,
   handler,
 };

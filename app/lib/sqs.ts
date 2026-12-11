@@ -1,4 +1,5 @@
 import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs";
+import type { JobMessage } from "@/lambda/index.d.mts";
 
 const client = new SQSClient({
   region: process.env.AWS_REGION!,
@@ -8,23 +9,11 @@ const client = new SQSClient({
   },
 });
 
-const QUEUE_URL = process.env.AWS_SQS_QUEUE_URL!;
-
-export interface SQSJobMessage {
-  jobId: string;
-  type: "PLAYLIST_MIGRATION";
-  spotifyUserId: string;
-  playlistUrls: string[];
-  options: {
-    visibility: "private" | "public";
-    maxTracksPerPlaylist?: number;
-  };
-}
-
-export async function enqueueJob(message: SQSJobMessage): Promise<void> {
+// Puts a job on the queue. AWS sees the new message and starts the worker with it.
+export async function enqueueJob(message: JobMessage): Promise<void> {
   await client.send(
     new SendMessageCommand({
-      QueueUrl: QUEUE_URL,
+      QueueUrl: process.env.AWS_SQS_QUEUE_URL!,
       MessageBody: JSON.stringify(message),
     })
   );

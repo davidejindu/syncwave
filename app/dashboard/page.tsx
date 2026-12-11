@@ -1,129 +1,119 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type CSSProperties, type FormEvent } from "react";
+import type { PublicJob } from "@/app/lib/publicJob";
+import type { SpotifyUser } from "@/app/lib/spotifyAuth";
 
-interface Job {
-  jobId: string;
-  status: "queued" | "processing" | "completed" | "failed";
-  progress: {
-    step: string;
-    percent: number;
+const POLL_INTERVAL_MS = 2000;
+const LOGIN_URL = "/api/auth/spotify/login";
+
+const colors = {
+  green: "#1DB954",
+  orange: "#FFA500",
+  red: "#FF4444",
+  muted: "#888",
+  faint: "#666",
+  border: "#333",
+  panel: "#1a1a1a",
+  page: "#0a0a0a",
+};
+
+const statusColors: Record<PublicJob["status"], string> = {
+  queued: colors.muted,
+  processing: colors.orange,
+  completed: colors.green,
+  failed: colors.red,
+};
+
+const pageStyle: CSSProperties = {
+  padding: "2rem",
+  maxWidth: "1200px",
+  margin: "0 auto",
+  fontFamily: "system-ui, -apple-system, sans-serif",
+  backgroundColor: colors.page,
+  minHeight: "100vh",
+  color: "#fff",
+};
+
+const panelStyle: CSSProperties = {
+  backgroundColor: colors.panel,
+  border: `1px solid ${colors.border}`,
+  borderRadius: "8px",
+  padding: "1.5rem",
+};
+
+const greenButtonStyle: CSSProperties = {
+  display: "inline-block",
+  backgroundColor: colors.green,
+  color: "#fff",
+  padding: "0.75rem 1.5rem",
+  borderRadius: "24px",
+  border: "none",
+  textDecoration: "none",
+  fontWeight: "bold",
+};
+
+function messageBoxStyle(color: string, background: string): CSSProperties {
+  return {
+    padding: "0.75rem 1rem",
+    backgroundColor: background,
+    border: `1px solid ${color}`,
+    borderRadius: "4px",
+    color,
+    fontSize: "0.9rem",
   };
-  createdAt: string;
-  updatedAt: string;
-  result?: {
-    spotifyPlaylistId: string;
-    spotifyPlaylistUrl: string;
-    spotifyPlaylistName: string;
-    matched: number;
-    failed: number;
-    failedSongs: string[];
-  };
-  error?: string;
 }
 
-function StatCard({
-  label,
-  value,
-  color,
-}: {
-  label: string;
-  value: number;
-  color: string;
-}) {
+// A small helper for calling our own API. If the user isn't logged in, it
+// sends them to the Spotify login page.
+async function fetchApi<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, { credentials: "include", ...init });
+
+  if (res.status === 401) {
+    window.location.href = LOGIN_URL;
+    throw new Error("Redirecting to login");
+  }
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+function StatCard({ label, value, color }: { label: string; value: number; color: string }) {
   return (
-    <div
-      style={{
-        backgroundColor: "#1a1a1a",
-        padding: "1.5rem",
-        borderRadius: "8px",
-        border: "1px solid #333",
-        borderLeft: `4px solid ${color}`,
-      }}
-    >
-      <div
-        style={{
-          fontSize: "2.5rem",
-          fontWeight: "bold",
-          marginBottom: "0.5rem",
-        }}
-      >
+    <div style={{ ...panelStyle, borderLeft: `4px solid ${color}` }}>
+      <div style={{ fontSize: "2.5rem", fontWeight: "bold", marginBottom: "0.5rem" }}>
         {value}
       </div>
-      <div
-        style={{
-          color: "#888",
-          fontSize: "0.9rem",
-          textTransform: "uppercase",
-        }}
-      >
+      <div style={{ color: colors.muted, fontSize: "0.9rem", textTransform: "uppercase" }}>
         {label}
       </div>
     </div>
   );
 }
 
-function JobCard({ job }: { job: Job }) {
-  const statusColors = {
-    queued: "#888",
-    processing: "#FFA500",
-    completed: "#1DB954",
-    failed: "#FF4444",
-  };
-
-  const statusEmojis = {
-    queued: "⏳",
-    processing: "🔄",
-    completed: "✅",
-    failed: "❌",
-  };
+function JobCard({ job }: { job: PublicJob }) {
+  const smallMuted: CSSProperties = { color: colors.muted, fontSize: "0.9rem" };
 
   return (
-    <div
-      style={{
-        backgroundColor: "#1a1a1a",
-        border: "1px solid #333",
-        borderRadius: "8px",
-        padding: "1.5rem",
-      }}
-    >
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          marginBottom: "1rem",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-          <span style={{ fontSize: "24px" }}>{statusEmojis[job.status]}</span>
-          <span
-            style={{
-              fontWeight: "bold",
-              fontSize: "1.1rem",
-              color: statusColors[job.status],
-            }}
-          >
-            {job.status.toUpperCase()}
-          </span>
-        </div>
-        <div
-          style={{
-            color: "#888",
-            fontSize: "0.85rem",
-            fontFamily: "monospace",
-          }}
-        >
+    <div style={panelStyle}>
+      <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "1rem" }}>
+        <span style={{ fontWeight: "bold", fontSize: "1.1rem", color: statusColors[job.status] }}>
+          {job.status.toUpperCase()}
+        </span>
+        <span style={{ color: colors.muted, fontSize: "0.85rem", fontFamily: "monospace" }}>
           {job.jobId}
-        </div>
+        </span>
       </div>
 
-      {job.status === "processing" && (
-        <div style={{ marginTop: "1rem" }}>
+      {(job.status === "queued" || job.status === "processing") && (
+        <div>
           <div
             style={{
               height: "8px",
-              backgroundColor: "#333",
+              backgroundColor: colors.border,
               borderRadius: "4px",
               overflow: "hidden",
               marginBottom: "0.5rem",
@@ -132,79 +122,23 @@ function JobCard({ job }: { job: Job }) {
             <div
               style={{
                 height: "100%",
-                backgroundColor: "#1DB954",
-                transition: "width 0.3s ease",
                 width: `${job.progress.percent}%`,
+                backgroundColor: colors.green,
+                transition: "width 0.3s ease",
               }}
             />
           </div>
-          <div style={{ color: "#888", fontSize: "0.9rem" }}>
+          <div style={smallMuted}>
             {job.progress.step} - {job.progress.percent}%
           </div>
         </div>
       )}
 
-      {job.status === "completed" && job.result && (
-        <div style={{ marginTop: "1rem" }}>
-          <div
-            style={{
-              fontSize: "1.1rem",
-              fontWeight: "bold",
-              marginBottom: "0.75rem",
-            }}
-          >
-            {job.result.spotifyPlaylistName}
-          </div>
-          <div style={{ display: "flex", gap: "1.5rem", marginBottom: "1rem" }}>
-            <span style={{ color: "#888", fontSize: "0.9rem" }}>
-              ✅ {job.result.matched} matched
-            </span>
-            <span style={{ color: "#888", fontSize: "0.9rem" }}>
-              ❌ {job.result.failed} failed
-            </span>
-            <span style={{ color: "#888", fontSize: "0.9rem" }}>
-              📊{" "}
-              {Math.round(
-                (job.result.matched /
-                  (job.result.matched + job.result.failed)) *
-                  100
-              )}
-              % accuracy
-            </span>
-          </div>
-          <a
-            href={job.result.spotifyPlaylistUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            style={{
-              display: "inline-block",
-              backgroundColor: "#1DB954",
-              color: "#fff",
-              padding: "0.75rem 1.5rem",
-              borderRadius: "24px",
-              textDecoration: "none",
-              fontWeight: "bold",
-              fontSize: "0.9rem",
-            }}
-          >
-            🎵 Open in Spotify
-          </a>
-        </div>
-      )}
+      {job.status === "completed" && job.result && <JobResult result={job.result} />}
 
-      {job.status === "failed" && job.error && (
-        <div
-          style={{
-            marginTop: "1rem",
-            padding: "1rem",
-            backgroundColor: "#2a1515",
-            border: "1px solid #FF4444",
-            borderRadius: "4px",
-          }}
-        >
-          <div style={{ color: "#FF4444", fontSize: "0.9rem" }}>
-            Error: {job.error}
-          </div>
+      {job.status === "failed" && (
+        <div style={messageBoxStyle(colors.red, "#2a1515")}>
+          Error: {job.error || "Unknown error"}
         </div>
       )}
 
@@ -212,249 +146,175 @@ function JobCard({ job }: { job: Job }) {
         style={{
           marginTop: "1rem",
           paddingTop: "1rem",
-          borderTop: "1px solid #333",
+          borderTop: `1px solid ${colors.border}`,
           display: "flex",
           justifyContent: "space-between",
+          color: colors.faint,
+          fontSize: "0.85rem",
         }}
       >
-        <div style={{ color: "#666", fontSize: "0.85rem" }}>
-          Created: {new Date(job.createdAt).toLocaleString()}
-        </div>
-        <div style={{ color: "#666", fontSize: "0.85rem" }}>
-          Updated: {new Date(job.updatedAt).toLocaleString()}
-        </div>
+        <span>Created: {new Date(job.createdAt).toLocaleString()}</span>
+        <span>Updated: {new Date(job.updatedAt).toLocaleString()}</span>
       </div>
     </div>
   );
 }
 
+function JobResult({ result }: { result: NonNullable<PublicJob["result"]> }) {
+  const total = result.matched + result.failed;
+  const matchRate = total > 0 ? Math.round((result.matched / total) * 100) : 0;
+  const smallMuted: CSSProperties = { color: colors.muted, fontSize: "0.9rem" };
+
+  return (
+    <div>
+      <div style={{ fontSize: "1.1rem", fontWeight: "bold", marginBottom: "0.75rem" }}>
+        {result.spotifyPlaylistName}
+      </div>
+      <div style={{ display: "flex", gap: "1.5rem", marginBottom: "1rem" }}>
+        <span style={smallMuted}>{result.matched} matched</span>
+        <span style={smallMuted}>{result.failed} not found</span>
+        <span style={smallMuted}>{matchRate}% match rate</span>
+      </div>
+
+      {result.failedSongs.length > 0 && (
+        <details style={{ ...smallMuted, marginBottom: "1rem" }}>
+          <summary style={{ cursor: "pointer" }}>Songs not found on Spotify</summary>
+          <ul style={{ marginTop: "0.5rem", paddingLeft: "1.25rem" }}>
+            {result.failedSongs.map((title, i) => (
+              <li key={i}>{title}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+
+      <a
+        href={result.spotifyPlaylistUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        style={{ ...greenButtonStyle, fontSize: "0.9rem" }}
+      >
+        Open in Spotify
+      </a>
+    </div>
+  );
+}
+
 export default function DashboardPage() {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const [profile, setProfile] = useState<any>(null);
-  const [jobs, setJobs] = useState<Job[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [profile, setProfile] = useState<SpotifyUser | null>(null);
+  const [jobs, setJobs] = useState<PublicJob[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
   const [playlistUrl, setPlaylistUrl] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
 
-  useEffect(() => {
-    // Fetch profile and jobs
-    fetch("/api/me", {
-      credentials: "include",
-    })
-      .then((res) => {
-        if (!res.ok) {
-          // 🆕 If 401, redirect to login instead of showing error
-          if (res.status === 401) {
-            window.location.href = "/api/auth/spotify/login";
-            return; // Stop processing
-          }
-          throw new Error(`HTTP ${res.status}`);
-        }
-        return res.json();
-      })
-      .then((data) => {
-        if (!data) return; // Handle redirect case
-        setProfile(data);
-        return fetch("/api/jobs/list", { credentials: "include" });
-      })
-      .then((res) => {
-        if (!res || !res.ok) return;
-        return res.json();
-      })
-      .then((data) => {
-        if (!data) return;
-        setJobs(data.jobs || []);
-        setLoading(false);
-      })
-      .catch((err) => {
-        // Don't show error if we're redirecting
-        if (err.message !== "Redirecting") {
-          setError(err.message);
-        }
-        setLoading(false);
-      });
+  const loadJobs = useCallback(async () => {
+    const data = await fetchApi<{ jobs: PublicJob[] }>("/api/jobs/list");
+    setJobs(data.jobs);
   }, []);
 
+  // When the page opens, load the user's profile first, then their jobs.
   useEffect(() => {
-    const processingJobs = jobs.filter(
-      (job) => job.status === "queued" || job.status === "processing"
-    );
+    (async () => {
+      try {
+        setProfile(await fetchApi<SpotifyUser>("/api/me"));
+        await loadJobs();
+      } catch (err) {
+        setLoadError(err instanceof Error ? err.message : "Failed to load");
+      }
+    })();
+  }, [loadJobs]);
 
-    if (processingJobs.length === 0) return;
+  // While a job is still running, check on it every 2 seconds so the progress
+  // bar moves. Once every job has finished, the checking stops.
+  const hasActiveJobs = jobs.some(job => job.status === "queued" || job.status === "processing");
 
-    const interval = setInterval(() => {
-      processingJobs.forEach(async (job) => {
-        const res = await fetch(`/api/jobs/${job.jobId}`, {
-          credentials: "include",
-        });
-        const updatedJob = await res.json();
+  useEffect(() => {
+    if (!hasActiveJobs) return;
 
-        setJobs((prev) =>
-          prev.map((j) => (j.jobId === updatedJob.jobId ? updatedJob : j))
-        );
-      });
-    }, 2000);
+    const interval = setInterval(async () => {
+      const activeIds = jobs
+        .filter(job => job.status === "queued" || job.status === "processing")
+        .map(job => job.jobId);
+
+      const updates = await Promise.all(
+        activeIds.map(id => fetchApi<PublicJob>(`/api/jobs/${id}`).catch(() => null))
+      );
+
+      setJobs(current =>
+        current.map(job => updates.find(update => update?.jobId === job.jobId) ?? job)
+      );
+    }, POLL_INTERVAL_MS);
 
     return () => clearInterval(interval);
-  }, [jobs]);
+  }, [hasActiveJobs, jobs]);
 
-  if (loading)
-    return (
-      <div
-        style={{
-          padding: "2rem",
-          maxWidth: "1200px",
-          margin: "0 auto",
-          backgroundColor: "#0a0a0a",
-          minHeight: "100vh",
-          color: "#fff",
-        }}
-      >
-        Loading...
-      </div>
-    );
-
-  if (error)
-    return (
-      <div
-        style={{
-          padding: "2rem",
-          maxWidth: "1200px",
-          margin: "0 auto",
-          backgroundColor: "#0a0a0a",
-          minHeight: "100vh",
-          color: "#fff",
-        }}
-      >
-        Error: {error}
-      </div>
-    );
-
-  if (!profile) {
-    if (typeof window !== "undefined") {
-      window.location.href = "/api/auth/spotify/login";
-    }
-    return (
-      <div
-        style={{
-          padding: "2rem",
-          maxWidth: "1200px",
-          margin: "0 auto",
-          backgroundColor: "#0a0a0a",
-          minHeight: "100vh",
-          color: "#fff",
-        }}
-      >
-        Redirecting to Spotify login...
-      </div>
-    );
-  }
-
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
     setSubmitError(null);
     setSubmitSuccess(null);
 
     try {
-      const res = await fetch("/api/jobs/submit", {
+      const data = await fetchApi<{ jobId: string }>("/api/jobs/submit", {
         method: "POST",
-        credentials: "include",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          type: "PLAYLIST_MIGRATION",
-          source: {
-            platform: "youtube",
-            playlistUrls: [playlistUrl],
-          },
-          target: {
-            platform: "spotify",
-          },
-          options: {
-            visibility: "private",
-          },
-        }),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ playlistUrl, visibility: "private" }),
       });
-
-      if (!res.ok) {
-        const error = await res.json();
-        throw new Error(error.error || "Failed to submit job");
-      }
-
-      const data = await res.json();
-      setSubmitSuccess(`Job submitted! ID: ${data.jobId}`);
+      setSubmitSuccess(`Job submitted: ${data.jobId}`);
       setPlaylistUrl("");
-
-      // Refresh jobs list
-      const jobsRes = await fetch("/api/jobs/list", { credentials: "include" });
-      const jobsData = await jobsRes.json();
-      setJobs(jobsData.jobs || []);
+      await loadJobs();
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : "Unknown error");
+      setSubmitError(err instanceof Error ? err.message : "Failed to submit");
     } finally {
       setSubmitting(false);
     }
   };
 
+  if (loadError) return <div style={pageStyle}>Error: {loadError}</div>;
+  if (!profile) return <div style={pageStyle}>Loading...</div>;
+
+  const countByStatus = (...statuses: PublicJob["status"][]) =>
+    jobs.filter(job => statuses.includes(job.status)).length;
+
   return (
-    <main
-      style={{
-        padding: "2rem",
-        maxWidth: "1200px",
-        margin: "0 auto",
-        fontFamily: "system-ui, -apple-system, sans-serif",
-        backgroundColor: "#0a0a0a",
-        minHeight: "100vh",
-        color: "#fff",
-      }}
-    >
-      <div
+    <main style={pageStyle}>
+      <header
         style={{
           display: "flex",
           justifyContent: "space-between",
           alignItems: "center",
           marginBottom: "2rem",
           paddingBottom: "1rem",
-          borderBottom: "2px solid #1DB954",
+          borderBottom: `2px solid ${colors.green}`,
         }}
       >
         <div>
-          <h1 style={{ margin: 0, fontSize: "2.5rem", color: "#1DB954" }}>
-            SyncWave Dashboard
-          </h1>
-          <p
-            style={{ margin: "0.5rem 0 0 0", color: "#888", fontSize: "1rem" }}
-          >
-            YouTube → Spotify Playlist Migration
+          <h1 style={{ margin: 0, fontSize: "2.5rem", color: colors.green }}>SyncWave</h1>
+          <p style={{ margin: "0.5rem 0 0 0", color: colors.muted }}>
+            YouTube to Spotify playlist migration
           </p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "1rem" }}>
           {profile.images?.[0] && (
+            // eslint-disable-next-line @next/next/no-img-element -- the picture comes straight from Spotify
             <img
               src={profile.images[0].url}
               width={50}
               height={50}
               alt="Spotify profile"
-              style={{ borderRadius: "50%", border: "2px solid #1DB954" }}
+              style={{ borderRadius: "50%", border: `2px solid ${colors.green}` }}
             />
           )}
           <div>
-            <div style={{ fontWeight: "bold", fontSize: "1.1rem" }}>
-              {profile.display_name}
-            </div>
-            <div style={{ color: "#888", fontSize: "0.9rem" }}>
-              {profile.id}
-            </div>
+            <div style={{ fontWeight: "bold", fontSize: "1.1rem" }}>{profile.display_name}</div>
+            <div style={{ color: colors.muted, fontSize: "0.9rem" }}>{profile.id}</div>
           </div>
         </div>
-      </div>
+      </header>
 
-      <div
+      <section
         style={{
           display: "grid",
           gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
@@ -462,153 +322,86 @@ export default function DashboardPage() {
           marginBottom: "2rem",
         }}
       >
-        <StatCard label="Total Jobs" value={jobs.length} color="#1DB954" />
+        <StatCard label="Total Jobs" value={jobs.length} color={colors.green} />
+        <StatCard label="Completed" value={countByStatus("completed")} color={colors.green} />
         <StatCard
-          label="Completed"
-          value={jobs.filter((j) => j.status === "completed").length}
-          color="#1DB954"
+          label="In Progress"
+          value={countByStatus("queued", "processing")}
+          color={colors.orange}
         />
-        <StatCard
-          label="Processing"
-          value={
-            jobs.filter(
-              (j) => j.status === "processing" || j.status === "queued"
-            ).length
-          }
-          color="#FFA500"
-        />
-        <StatCard
-          label="Failed"
-          value={jobs.filter((j) => j.status === "failed").length}
-          color="#FF4444"
-        />
-      </div>
+        <StatCard label="Failed" value={countByStatus("failed")} color={colors.red} />
+      </section>
 
-      <div style={{ marginTop: "2rem", marginBottom: "2rem" }}>
-        <h2 style={{ fontSize: "1.5rem", marginBottom: "1rem", color: "#fff" }}>
-          Migrate YouTube Playlist
-        </h2>
-        <form onSubmit={handleSubmit}>
-          <div
-            style={{
-              backgroundColor: "#1a1a1a",
-              border: "1px solid #333",
-              borderRadius: "8px",
-              padding: "1.5rem",
-            }}
+      <section style={{ marginBottom: "2rem" }}>
+        <h2 style={{ fontSize: "1.5rem", marginBottom: "1rem" }}>Migrate a YouTube Playlist</h2>
+        <form onSubmit={handleSubmit} style={panelStyle}>
+          <label
+            htmlFor="playlistUrl"
+            style={{ display: "block", marginBottom: "0.5rem", color: colors.muted, fontSize: "0.9rem" }}
           >
-            <div style={{ marginBottom: "1rem" }}>
-              <label
-                htmlFor="playlistUrl"
-                style={{
-                  display: "block",
-                  marginBottom: "0.5rem",
-                  color: "#888",
-                  fontSize: "0.9rem",
-                }}
-              >
-                YouTube Playlist URL
-              </label>
-              <input
-                id="playlistUrl"
-                type="text"
-                value={playlistUrl}
-                onChange={(e) => setPlaylistUrl(e.target.value)}
-                placeholder="https://www.youtube.com/playlist?list=..."
-                required
-                disabled={submitting}
-                style={{
-                  width: "100%",
-                  padding: "0.75rem",
-                  backgroundColor: "#0a0a0a",
-                  border: "1px solid #333",
-                  borderRadius: "4px",
-                  color: "#fff",
-                  fontSize: "1rem",
-                  outline: "none",
-                }}
-              />
+            YouTube playlist URL
+          </label>
+          <input
+            id="playlistUrl"
+            type="url"
+            value={playlistUrl}
+            onChange={e => setPlaylistUrl(e.target.value)}
+            placeholder="https://www.youtube.com/playlist?list=..."
+            required
+            disabled={submitting}
+            style={{
+              width: "100%",
+              padding: "0.75rem",
+              marginBottom: "1rem",
+              backgroundColor: colors.page,
+              border: `1px solid ${colors.border}`,
+              borderRadius: "4px",
+              color: "#fff",
+              fontSize: "1rem",
+            }}
+          />
+
+          {submitError && (
+            <div style={{ ...messageBoxStyle(colors.red, "#2a1515"), marginBottom: "1rem" }}>
+              {submitError}
             </div>
+          )}
+          {submitSuccess && (
+            <div style={{ ...messageBoxStyle(colors.green, "#1a2a1a"), marginBottom: "1rem" }}>
+              {submitSuccess}
+            </div>
+          )}
 
-            {submitError && (
-              <div
-                style={{
-                  padding: "0.75rem",
-                  backgroundColor: "#2a1515",
-                  border: "1px solid #FF4444",
-                  borderRadius: "4px",
-                  marginBottom: "1rem",
-                }}
-              >
-                <div style={{ color: "#FF4444", fontSize: "0.9rem" }}>
-                  ❌ {submitError}
-                </div>
-              </div>
-            )}
-
-            {submitSuccess && (
-              <div
-                style={{
-                  padding: "0.75rem",
-                  backgroundColor: "#1a2a1a",
-                  border: "1px solid #1DB954",
-                  borderRadius: "4px",
-                  marginBottom: "1rem",
-                }}
-              >
-                <div style={{ color: "#1DB954", fontSize: "0.9rem" }}>
-                  ✅ {submitSuccess}
-                </div>
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={submitting || !playlistUrl}
-              style={{
-                backgroundColor: submitting ? "#555" : "#1DB954",
-                color: "#fff",
-                padding: "0.75rem 2rem",
-                borderRadius: "24px",
-                border: "none",
-                fontWeight: "bold",
-                fontSize: "1rem",
-                cursor: submitting ? "not-allowed" : "pointer",
-                transition: "background-color 0.2s",
-              }}
-            >
-              {submitting ? "Submitting..." : "🚀 Migrate Playlist"}
-            </button>
-          </div>
-        </form>
-      </div>
-
-      <div style={{ marginTop: "2rem" }}>
-        <h2 style={{ fontSize: "1.5rem", marginBottom: "1rem", color: "#fff" }}>
-          Recent Jobs
-        </h2>
-        {jobs.length === 0 ? (
-          <div
+          <button
+            type="submit"
+            disabled={submitting || !playlistUrl}
             style={{
-              textAlign: "center",
-              padding: "4rem 2rem",
-              backgroundColor: "#1a1a1a",
-              borderRadius: "8px",
-              color: "#888",
+              ...greenButtonStyle,
+              fontSize: "1rem",
+              padding: "0.75rem 2rem",
+              backgroundColor: submitting ? "#555" : colors.green,
+              cursor: submitting ? "not-allowed" : "pointer",
             }}
           >
-            <p>No jobs yet. Submit your first playlist migration!</p>
+            {submitting ? "Submitting..." : "Migrate Playlist"}
+          </button>
+        </form>
+      </section>
+
+      <section>
+        <h2 style={{ fontSize: "1.5rem", marginBottom: "1rem" }}>Recent Jobs</h2>
+        {jobs.length === 0 ? (
+          <div style={{ ...panelStyle, textAlign: "center", padding: "4rem 2rem", color: colors.muted }}>
+            No jobs yet. Submit your first playlist migration above.
           </div>
         ) : (
-          <div
-            style={{ display: "flex", flexDirection: "column", gap: "1rem" }}
-          >
-            {jobs.map((job) => (
+          <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+            {jobs.map(job => (
               <JobCard key={job.jobId} job={job} />
             ))}
           </div>
         )}
-      </div>
+      </section>
     </main>
   );
 }

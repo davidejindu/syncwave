@@ -1,15 +1,32 @@
+// The worker is plain JavaScript so Lambda can run it without a build step.
+// This file describes its types, so the TypeScript website can use it safely.
+
+export type JobStatus = "queued" | "processing" | "completed" | "failed";
+
+export interface JobOptions {
+  visibility: "private" | "public";
+  maxTracksPerPlaylist?: number;
+}
+
+export interface JobResult {
+  spotifyPlaylistId: string;
+  spotifyPlaylistUrl: string;
+  spotifyPlaylistName: string;
+  matched: number;
+  failed: number;
+  failedSongs: string[];
+}
+
+// What a job looks like in the database.
 export interface Job {
   jobId: string;
   type: "PLAYLIST_MIGRATION";
-  status: "queued" | "processing" | "completed" | "failed";
+  status: JobStatus;
   spotifyUserId: string;
-  spotifyRefreshToken: string;
+  spotifyRefreshToken: string; // lets the worker use Spotify for the user, never sent to the browser
   displayName?: string;
   playlistUrls: string[];
-  options: {
-    visibility: "private" | "public";
-    maxTracksPerPlaylist?: number;
-  };
+  options: JobOptions;
   progress: {
     step: string;
     percent: number;
@@ -17,41 +34,18 @@ export interface Job {
   createdAt: string;
   updatedAt: string;
   error?: string;
-  spotifyPlaylistId?: string;
+  spotifyPlaylistId?: string; // saved as soon as the Spotify playlist is created
   spotifyPlaylistUrl?: string;
-  result?: { 
-    spotifyPlaylistId: string;
-    spotifyPlaylistUrl: string;
-    spotifyPlaylistName: string;
-    matched: number;
-    failed: number;
-    failedSongs: string[];
-  };
+  result?: JobResult;
 }
 
-export interface YouTubeVideo {
-  title: string;
-  videoId: string;
-  duration: number;
-}
-
-export interface YouTubePlaylist {
-  title: string;
-  videos: YouTubeVideo[];
-}
-
-export interface SpotifySearchResult {
-  id: string;
-  name: string;
-  artists: string[];
-  duration_ms: number;
-  uri: string;
-}
-
-export interface MatchResult {
-  spotifyTrack: SpotifySearchResult | null;
-  confidence: number;
-  reason?: string;
+// The message the website sends to the worker through the queue.
+export interface JobMessage {
+  jobId: string;
+  type: "PLAYLIST_MIGRATION";
+  spotifyUserId: string;
+  playlistUrls: string[];
+  options: JobOptions;
 }
 
 export interface NormalizedSong {
@@ -60,52 +54,29 @@ export interface NormalizedSong {
   originalTitle: string;
 }
 
-export function getJob(jobId: string): Promise<Job | null>;
+export interface SpotifyCandidate {
+  name: string;
+  artists: string[];
+  durationSeconds: number;
+  uri: string;
+}
+
 export function createJob(job: Job): Promise<void>;
-export function updateJob(jobId: string, updates: Partial<Job>): Promise<void>;
-export function getCachedMatch(youtubeTitle: string): Promise<string | null>;
-export function setCachedMatch(
-  youtubeTitle: string,
-  spotifyUri: string,
-  spotifyName: string,
-  spotifyArtists: string[]
-): Promise<void>;
-export function scrapeYouTubePlaylist(playlistUrl: string): Promise<YouTubePlaylist>;
-export function normalizeYouTubeTitle(title: string): NormalizedSong;
+export function getJob(jobId: string): Promise<Job | null>;
+export function listJobsForUser(spotifyUserId: string): Promise<Job[]>;
+export function updateJob(jobId: string, fields: Partial<Job>): Promise<void>;
 export function refreshSpotifyToken(refreshToken: string): Promise<{
   access_token: string;
   token_type: string;
   expires_in: number;
   scope: string;
+  refresh_token?: string;
 }>;
-export function searchSpotifyTrack(query: string, accessToken: string): Promise<SpotifySearchResult[]>;
+export function normalizeYouTubeTitle(title: string): NormalizedSong;
 export function matchTrack(
-  ytTitle: string,
-  ytArtist: string,
-  ytDuration: number,
-  spotifyResults: SpotifySearchResult[]
-): MatchResult;
-export function createSpotifyPlaylist(
-  userId: string,
-  name: string,
-  description: string,
-  accessToken: string
-): Promise<{ id: string; url: string }>;
-export function addTracksToPlaylist(
-  playlistId: string,
-  trackUris: string[],
-  accessToken: string
-): Promise<void>;
-export function processJob(jobMessage: {
-  jobId: string;
-  spotifyUserId: string;
-  playlistUrls: string[];
-}): Promise<void>;
-export function handler(event: {
-  Records: Array<{
-    body: string;
-  }>;
-}): Promise<{
-  statusCode: number;
-  body: string;
-}>;
+  song: NormalizedSong,
+  durationSeconds: number,
+  candidates: SpotifyCandidate[]
+): { track: SpotifyCandidate | null; score: number };
+export function processJob(jobMessage: JobMessage): Promise<void>;
+export function handler(event: { Records: Array<{ body: string }> }): Promise<void>;

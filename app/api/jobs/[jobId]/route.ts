@@ -1,73 +1,26 @@
 import { NextResponse } from "next/server";
-import { cookies } from "next/headers";
 import { getJob } from "@/lambda/index.mjs";
+import { getSpotifyUser } from "@/app/lib/spotifyAuth";
+import { toPublicJob } from "@/app/lib/publicJob";
 
+// Returns the status and progress of one job. While a job is running, the
+// dashboard calls this every 2 seconds to move the progress bar.
 export async function GET(
-  req: Request,
-  { params }: { params: Promise<{ jobId: string }> }  // ← Changed to Promise
+  _req: Request,
+  { params }: { params: Promise<{ jobId: string }> }
 ) {
-  // 1. Authenticate user
-  const cookieStore = await cookies();
-  const refreshToken = cookieStore.get("spotify_refresh_token")?.value;
+  const auth = await getSpotifyUser();
+  if (auth.error) return auth.error;
 
-  if (!refreshToken) {
-    return NextResponse.json(
-      { error: "Not authenticated" },
-      { status: 401 }
-    );
-  }
-
-  // 2. Get Spotify user ID
-  const accessToken = cookieStore.get("spotify_access_token")?.value;
-  
-  if (!accessToken) {
-    return NextResponse.json(
-      { error: "No access token - please refresh" },
-      { status: 401 }
-    );
-  }
-
-  const spotifyRes = await fetch("https://api.spotify.com/v1/me", {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-
-  if (!spotifyRes.ok) {
-    return NextResponse.json(
-      { error: "Failed to verify Spotify identity" },
-      { status: 401 }
-    );
-  }
-
-  const spotifyUser = await spotifyRes.json();
-  const spotifyUserId = spotifyUser.id;
-
-  // 3. Get job from DynamoDB
-  const { jobId } = await params;  // ← Await params first!
+  const { jobId } = await params;
   const job = await getJob(jobId);
 
-  if (!job) {
-    return NextResponse.json(
-      { error: "Job not found" },
-      { status: 404 }
-    );
+  // Users can only see their own jobs. If it's someone else's job we say it
+  // doesn't exist, rather than "not allowed", so nobody can find out which job
+  // IDs are real by guessing.
+  if (!job || job.spotifyUserId !== auth.user.id) {
+    return NextResponse.json({ error: "Job not found" }, { status: 404 });
   }
 
-  // 4. Verify job belongs to user
-  if (job.spotifyUserId !== spotifyUserId) {
-    return NextResponse.json(
-      { error: "Unauthorized - this job belongs to another user" },
-      { status: 403 }
-    );
-  }
-
-  // 5. Return job status
-  return NextResponse.json({
-    jobId: job.jobId,
-    status: job.status,
-    progress: job.progress,
-    createdAt: job.createdAt,
-    updatedAt: job.updatedAt,
-    error: job.error,
-    result: job.result,
-  });
+  return NextResponse.json(toPublicJob(job));
 }

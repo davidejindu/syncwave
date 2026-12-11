@@ -1,166 +1,83 @@
 import { NextResponse } from "next/server";
-import { cookies } from "next/headers";
-import { generateJobId } from "@/app/lib/jobId";
 import { createJob } from "@/lambda/index.mjs";
 import type { Job } from "@/lambda/index.d.mts";
+import { generateJobId } from "@/app/lib/jobId";
 import { enqueueJob } from "@/app/lib/sqs";
+import { getSpotifyUser } from "@/app/lib/spotifyAuth";
 
 interface SubmitJobRequest {
-  type: "PLAYLIST_MIGRATION";
-  source: {
-    platform: "youtube";
-    playlistUrls: string[];
-  };
-  target: {
-    platform: "spotify";
-  };
-  options?: {
-    visibility?: "private" | "public";
-    maxTracksPerPlaylist?: number;
-  };
+  playlistUrl?: unknown;
+  visibility?: unknown;
 }
 
+const MAX_URL_LENGTH = 2048;
+
+// Called when the user submits a playlist link on the dashboard.
+//
+// This route doesn't do the migration itself, because that takes minutes.
+// It saves the job and hands it to the worker through a queue, then answers
+// right away. The dashboard then checks back for progress.
 export async function POST(req: Request) {
-  // 1. Authenticate user via cookies
-  const cookieStore = await cookies();
-  const refreshToken = cookieStore.get("spotify_refresh_token")?.value;
-  const accessToken = cookieStore.get("spotify_access_token")?.value;
+  const auth = await getSpotifyUser();
+  if (auth.error) return auth.error;
 
-  if (!refreshToken || !accessToken) {
-    return NextResponse.json(
-      { error: "Not authenticated" },
-      { status: 401 }
-    );
-  }
-
-  // 2. Get user identity from Spotify
-  const spotifyRes = await fetch("https://api.spotify.com/v1/me", {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-
-  if (!spotifyRes.ok) {
-    return NextResponse.json(
-      { error: "Failed to verify Spotify identity" },
-      { status: 401 }
-    );
-  }
-
-  const spotifyUser = await spotifyRes.json();
-  const spotifyUserId = spotifyUser.id;
-  const displayName = spotifyUser.display_name;
-
-  // 3. Parse and validate request
   let body: SubmitJobRequest;
-
   try {
     body = await req.json();
   } catch {
+    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+  }
+
+  const { playlistUrl } = body;
+
+  // Check the link now, so a typo shows an error straight away instead of
+  // turning into a failed job a few seconds later.
+  if (
+    typeof playlistUrl !== "string" ||
+    playlistUrl.length > MAX_URL_LENGTH ||
+    !/[?&]list=[^&#]+/.test(playlistUrl)
+  ) {
     return NextResponse.json(
-      { error: "Invalid JSON" },
+      { error: "Enter a YouTube playlist URL (it should contain ?list=...)" },
       { status: 400 }
     );
   }
 
-  // Validate type
-  if (body.type !== "PLAYLIST_MIGRATION") {
-    return NextResponse.json(
-      { error: "Invalid job type" },
-      { status: 400 }
-    );
-  }
-
-  // Validate source
-  if (body.source?.platform !== "youtube") {
-    return NextResponse.json(
-      { error: "Only YouTube source supported" },
-      { status: 400 }
-    );
-  }
-
-  // Validate playlist URLs
-  const playlistUrls = body.source?.playlistUrls || [];
-
-  if (!Array.isArray(playlistUrls) || playlistUrls.length === 0) {
-    return NextResponse.json(
-      { error: "playlistUrls must be non-empty array" },
-      { status: 400 }
-    );
-  }
-
-  if (playlistUrls.length > 20) {
-    return NextResponse.json(
-      { error: "Maximum 20 playlists per job" },
-      { status: 400 }
-    );
-  }
-
-  // Validate each URL
-  for (const url of playlistUrls) {
-    if (typeof url !== "string" || url.length > 2048) {
-      return NextResponse.json(
-        { error: "Invalid playlist URL" },
-        { status: 400 }
-      );
-    }
-  }
-
-  // 4. Generate job ID
-  const jobId = generateJobId();
-
-  // 5. Create job record in DynamoDB
+  // Build the job. It starts out as queued until the worker picks it up.
+  const now = new Date().toISOString();
   const job: Job = {
-    jobId,
+    jobId: generateJobId(),
     type: "PLAYLIST_MIGRATION",
     status: "queued",
-    spotifyUserId,
-    spotifyRefreshToken: refreshToken,
-    displayName,
-    playlistUrls,
-    options: {
-      visibility: body.options?.visibility || "private",
-      maxTracksPerPlaylist: body.options?.maxTracksPerPlaylist || 500,
-    },
-    progress: {
-      step: "queued",
-      percent: 0,
-    },
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    spotifyUserId: auth.user.id,
+    // The worker doesn't have the user's browser cookies, so we save their
+    // refresh token on the job. That's how the worker can use Spotify for them.
+    spotifyRefreshToken: auth.refreshToken,
+    displayName: auth.user.display_name ?? undefined,
+    playlistUrls: [playlistUrl],
+    options: { visibility: body.visibility === "public" ? "public" : "private" },
+    progress: { step: "queued", percent: 0 },
+    createdAt: now,
+    updatedAt: now,
   };
 
+  // This is where the website hands off to the worker. First we save the job
+  // so the dashboard can show it, then we put it on the queue, which starts
+  // the Lambda.
   try {
     await createJob(job);
-  } catch (error) {
-    console.error("Failed to create job in DynamoDB:", error);
-    return NextResponse.json(
-      { error: "Failed to create job" },
-      { status: 500 }
-    );
-  }
-
-  // 6. Enqueue job to SQS
-  try {
     await enqueueJob({
-      jobId,
-      type: "PLAYLIST_MIGRATION",
-      spotifyUserId,
-      playlistUrls,
+      jobId: job.jobId,
+      type: job.type,
+      spotifyUserId: job.spotifyUserId,
+      playlistUrls: job.playlistUrls,
       options: job.options,
     });
   } catch (error) {
-    console.error("Failed to enqueue job to SQS:", error);
-    return NextResponse.json(
-      { error: "Failed to queue job" },
-      { status: 500 }
-    );
+    console.error("Failed to submit job:", error);
+    return NextResponse.json({ error: "Failed to submit job" }, { status: 500 });
   }
 
-  // 7. Return 202 Accepted
-  return NextResponse.json(
-    {
-      jobId,
-      status: "queued",
-    },
-    { status: 202 }
-  );
+  // 202 means "accepted, but not finished yet".
+  return NextResponse.json({ jobId: job.jobId, status: job.status }, { status: 202 });
 }
