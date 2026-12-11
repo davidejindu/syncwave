@@ -38,6 +38,15 @@ const MIN_MATCH_SCORE = 35;
 // Only matches we're really sure about get saved for next time.
 const CACHE_MIN_SCORE = 70;
 
+// When we know the artist, the Spotify track's artist has to be at least this
+// close. This stops a cover with the same song name from being picked when
+// the original isn't on Spotify.
+const MIN_ARTIST_SIMILARITY = 0.5;
+
+// Same idea for the song name. Without this, a different song by the right
+// artist with a similar length could still score high enough to be picked.
+const MIN_TITLE_SIMILARITY = 0.5;
+
 const DEFAULT_MAX_TRACKS = 500;
 const SPOTIFY_MAX_RETRIES = 5;
 const SPOTIFY_TRACKS_PER_REQUEST = 100; // Spotify won't take more than 100 at once
@@ -104,8 +113,9 @@ async function setProgress(jobId, step, percent) {
 
 // Song cache
 
-// The cache remembers which Spotify track a YouTube title matched, so popular
-// songs don't need to be searched again in later migrations.
+// The cache remembers which Spotify track a song matched, so popular songs
+// don't need to be searched again in later migrations. The key is the cleaned
+// "artist - title", so the same song uploaded by different channels still hits.
 
 async function getCachedMatch(youtubeTitle) {
   try {
@@ -224,6 +234,7 @@ async function fetchYouTubePlaylist(playlistUrl) {
       for (const video of details.items ?? []) {
         videos.push({
           title: video.snippet.title,
+          channel: video.snippet.channelTitle ?? "",
           videoId: video.id,
           duration: parseISO8601Duration(video.contentDetails.duration),
         });
@@ -255,18 +266,20 @@ function parseISO8601Duration(duration) {
 
 // Cleaning up titles
 
-// Extra labels people put in video titles that aren't part of the song name,
-// like "(Official Video)" or "[Lyrics]".
+// Labels people put in video titles that say nothing about which recording it
+// is, like "(Official Video)" or "[Lyrics]". These get removed.
+//
+// Labels like "(Live)" or "(Remix)" are left in on purpose. Those are
+// different recordings, so we search for them and prefer them when Spotify
+// has them.
 const TITLE_LABELS = [
   "official video", "official audio", "official music video", "official 4k video",
-  "official lyric video", "lyric video", "music video", "video", "audio", "lyrics",
-  "hd", "4k", "visualizer", "visualiser", "explicit", "clean", "radio edit",
-  "remix", "remaster", "remastered", "live", "acoustic", "cover",
-  "slowed", "reverb", "slowed + reverb", "sped up", "8d audio", "nightcore",
+  "official lyric video", "official visualizer", "lyric video", "music video",
+  "video", "audio", "lyrics", "hd", "4k", "visualizer", "visualiser",
+  "explicit", "clean", "remaster", "remastered",
 ];
 
-// Some labels contain characters that mean something special in a regex, like
-// the plus in "slowed + reverb". This makes them match as normal text.
+// Makes sure any special regex characters in a label match as normal text.
 const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // Matches any of the labels above when they're inside round or square brackets.
@@ -282,6 +295,13 @@ const CREDIT_PATTERN = /[(\[](?:ft\.|feat\.|featuring|prod\. by)[^)\]]*[)\]]/gi;
 // dividers people actually use between the two.
 const ARTIST_SEPARATORS = [" - ", " – ", " — ", ": ", " | "];
 
+// Spotify adds things like " - Remastered 2011" to track names. We drop those
+// before comparing, since it's the same song.
+const SPOTIFY_REMASTER_PATTERN = / - [^-]*remaster[^-]*$/i;
+
+// "Drake ft. Future" in the artist part of a title. We only keep "Drake".
+const ARTIST_FEATURE_PATTERN = /\s+(?:ft\.?|feat\.?|featuring)\s+.*$/i;
+
 // Turns a messy video title into a clean artist and song name to search with.
 // "Drake - God's Plan (Official Video)" becomes artist "Drake" and title "God's Plan".
 function normalizeYouTubeTitle(originalTitle) {
@@ -296,12 +316,43 @@ function normalizeYouTubeTitle(originalTitle) {
   for (const separator of ARTIST_SEPARATORS) {
     if (cleaned.includes(separator)) {
       const [artist, ...rest] = cleaned.split(separator);
-      return { artist: artist.trim(), title: rest.join(separator).trim(), originalTitle };
+      return {
+        artist: artist.replace(ARTIST_FEATURE_PATTERN, "").trim(),
+        title: rest.join(separator).trim(),
+        originalTitle,
+      };
     }
   }
 
-  // No divider means we don't know the artist, so we search by title only.
+  // No divider means the title alone doesn't tell us the artist.
   return { artist: "", title: cleaned, originalTitle };
+}
+
+// Some YouTube channels clearly belong to the artist. YouTube's auto-generated
+// music channels are named "Drake - Topic", and label channels "DrakeVEVO".
+// For those we can use the channel name as the artist. Any other channel name
+// could be anyone, like a fan or a lyrics channel, so we don't guess.
+function artistFromChannel(channel) {
+  const topic = channel.match(/^(.+) - Topic$/);
+  if (topic) return topic[1].trim();
+
+  const vevo = channel.match(/^(.+?)\s*VEVO$/i);
+  if (vevo) return vevo[1].trim();
+
+  return "";
+}
+
+// Puts text into a plain form for comparing. Lowercase, no credits, no
+// punctuation. That way "God's Plan" and "Gods Plan" are equal, and so are
+// "Song (Live)" and Spotify's "Song - Live".
+function comparable(text) {
+  return text
+    .replace(SPOTIFY_REMASTER_PATTERN, "")
+    .replace(CREDIT_PATTERN, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 // Spotify
@@ -421,16 +472,14 @@ function matchTrack(song, durationSeconds, candidates) {
   let best = { track: null, score: 0 };
 
   for (const candidate of candidates) {
-    let score = similarity(song.title, candidate.name) * TITLE_WEIGHT;
+    let score = scoreCandidate(song.title, song.artist, durationSeconds, candidate);
 
-    // We can only score the artist if the YouTube title had one. Some songs
-    // have several artists, so we use whichever one is closest.
-    if (song.artist && candidate.artists.length > 0) {
-      const artistScores = candidate.artists.map(name => similarity(song.artist, name));
-      score += Math.max(...artistScores) * ARTIST_WEIGHT;
+    // Some uploads are titled the wrong way round, "Song - Artist". We try
+    // that reading too and keep whichever scores higher.
+    if (song.artist) {
+      const flipped = scoreCandidate(song.artist, song.title, durationSeconds, candidate);
+      score = Math.max(score, flipped);
     }
-
-    score += durationScore(Math.abs(durationSeconds - candidate.durationSeconds));
 
     if (score > best.score) {
       best = { track: candidate, score };
@@ -438,6 +487,59 @@ function matchTrack(song, durationSeconds, candidates) {
   }
 
   return best.score >= MIN_MATCH_SCORE ? best : { track: null, score: best.score };
+}
+
+// Scores one Spotify track out of 100 for one reading of the YouTube title.
+// A score of 0 means it's ruled out completely.
+function scoreCandidate(title, artist, durationSeconds, candidate) {
+  // The song name has to be close. Spotify sometimes adds extra words, like
+  // "Love Me Like You Do - From Fifty Shades Of Grey", so a name that contains
+  // ours counts as close enough too.
+  const titleSimilarity = similarity(title, candidate.name);
+  if (titleSimilarity < MIN_TITLE_SIMILARITY && !containsName(candidate.name, title)) {
+    return 0;
+  }
+
+  let score = titleSimilarity * TITLE_WEIGHT;
+  const lengthScore = durationScore(Math.abs(durationSeconds - candidate.durationSeconds));
+
+  // Without an artist we only have the title and length to go on, so the best
+  // possible score is 70. That makes us stricter when we know less.
+  if (artist) {
+    // Songs can have several artists, so we use whichever one is closest.
+    const artistScores = candidate.artists.map(name => artistSimilarity(artist, name));
+    const bestArtist = Math.max(0, ...artistScores);
+
+    // If none of the artists are close, it's someone else's song with the
+    // same name, like a cover. That's not a match at all.
+    if (bestArtist < MIN_ARTIST_SIMILARITY) {
+      return 0;
+    }
+    score += bestArtist * ARTIST_WEIGHT;
+  } else if (lengthScore === 0) {
+    // With no artist to check, the length has to roughly match too. Lots of
+    // different songs are called "Intro".
+    return 0;
+  }
+
+  return score + lengthScore;
+}
+
+// True if one name is found inside the other, after putting both in plain form.
+// Very short names like "X" would be found inside almost anything, so they don't count.
+function containsName(a, b) {
+  const x = comparable(a);
+  const y = comparable(b);
+  const shorter = x.length < y.length ? x : y;
+  const longer = x.length < y.length ? y : x;
+  return shorter.length >= 3 && longer.includes(shorter);
+}
+
+// Like similarity, but if one name contains the other it counts as a full
+// match. A title might say "Drake, Future" when Spotify lists "Drake" and
+// "Future" as separate artists.
+function artistSimilarity(a, b) {
+  return containsName(a, b) ? 1 : similarity(a, b);
 }
 
 // The closer the lengths, the more points. Music videos often have an intro
@@ -450,11 +552,12 @@ function durationScore(differenceSeconds) {
   return 0;
 }
 
-// How alike two strings are, from 0 to 1, ignoring capital letters.
-// "gods plan" and "god's plan" are one character apart, so they score 0.9.
+// How alike two strings are, from 0 to 1, after putting both in plain form.
+// "God's Plan" and "Gods Plan" become the same text, so they score 1.
+// "gods plan" and "good plan" are one letter apart out of 9, so about 0.89.
 function similarity(a, b) {
-  a = a.toLowerCase();
-  b = b.toLowerCase();
+  a = comparable(a);
+  b = comparable(b);
   const longerLength = Math.max(a.length, b.length);
   if (longerLength === 0) return 1;
   return (longerLength - levenshteinDistance(a, b)) / longerLength;
@@ -485,13 +588,24 @@ function levenshteinDistance(a, b) {
 // Finds the Spotify version of one YouTube video, or returns null if there's
 // no good match.
 async function findSpotifyTrack(video, accessToken) {
-  // If we've matched this exact title before, skip the search.
-  const cachedUri = await getCachedMatch(video.title);
-  if (cachedUri) {
-    return { uri: cachedUri, fromCache: true };
+  const song = normalizeYouTubeTitle(video.title);
+
+  // If the title doesn't say who the artist is, the channel might.
+  if (!song.artist) {
+    song.artist = artistFromChannel(video.channel);
   }
 
-  const song = normalizeYouTubeTitle(video.title);
+  // We only use the cache when we know the artist. Plenty of different songs
+  // share a title like "Intro", so a title on its own isn't safe to look up.
+  const cacheKey = song.artist ? `${comparable(song.artist)} - ${comparable(song.title)}` : null;
+
+  if (cacheKey) {
+    const cachedUri = await getCachedMatch(cacheKey);
+    if (cachedUri) {
+      return { uri: cachedUri, fromCache: true };
+    }
+  }
+
   const query = song.artist ? `${song.title} ${song.artist}` : song.title;
   const candidates = await searchSpotifyTracks(query, accessToken);
   await sleep(DELAY_BETWEEN_SEARCHES_MS);
@@ -503,8 +617,8 @@ async function findSpotifyTrack(video, accessToken) {
   }
 
   // Only save matches we're confident in, so a wrong guess doesn't get reused.
-  if (score >= CACHE_MIN_SCORE) {
-    await setCachedMatch(video.title, track);
+  if (cacheKey && score >= CACHE_MIN_SCORE) {
+    await setCachedMatch(cacheKey, track);
   }
 
   return { uri: track.uri, fromCache: false };
@@ -656,6 +770,7 @@ export {
   updateJob,
   refreshSpotifyToken,
   normalizeYouTubeTitle,
+  artistFromChannel,
   matchTrack,
   processJob,
   handler,

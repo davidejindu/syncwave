@@ -73,6 +73,7 @@ export function refreshSpotifyToken(refreshToken: string): Promise<{
   refresh_token?: string;
 }>;
 export function normalizeYouTubeTitle(title: string): NormalizedSong;
+export function artistFromChannel(channel: string): string;
 export function matchTrack(
   song: NormalizedSong,
   durationSeconds: number,

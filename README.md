@@ -27,12 +27,16 @@ AWS SQS queue ──── triggers ────► AWS Lambda worker
 
 YouTube titles are messy ("Drake - God's Plan (Official Video) [HD]"), so the worker:
 
-1. **Cleans the title**: strips labels like `(Official Video)`, `[Lyrics]` and `(feat. ...)`, then splits `Artist - Song` on the separator.
-2. **Searches Spotify** for the song and artist and takes the top 10 results.
-3. **Scores each result** out of 100: title similarity up to 50 points, artist similarity up to 30, and up to 20 for a close duration. Similarity is based on edit distance (Levenshtein).
-4. **Keeps the best result if it scores at least 35**; otherwise the song is listed as not found.
+1. **Cleans the title.** Removes labels that don't change the recording, like `(Official Video)` and `[Lyrics]`, plus credits like `(feat. ...)`. Labels that do, like `(Live)` or `(Remix)`, are kept so that version is preferred.
+2. **Finds the artist.** Splits `Artist - Song` on the divider. If there's no divider, it uses the channel name when the channel clearly belongs to the artist (`Drake - Topic`, `DrakeVEVO`).
+3. **Searches Spotify** for the song and artist and takes the top 10 results.
+4. **Scores each result out of 100.** Title similarity is worth up to 50 points, artist similarity up to 30, and a close duration up to 20. Similarity uses edit distance (Levenshtein) after removing punctuation and Spotify suffixes like `- Remastered 2011`. Titles written the wrong way round (`Song - Artist`) are scored both ways.
+5. **Rejects other artists' versions.** When the artist is known, a result by a different artist (like a cover) is not a match, however close the title is.
+6. **Keeps the best result if it scores at least 35.** Otherwise the song is listed as not found.
 
-Matches scoring 70 or more are cached in DynamoDB by YouTube title, so popular songs skip the Spotify search next time.
+Matches scoring 70 or more are cached in DynamoDB by the cleaned artist and title, so popular songs skip the Spotify search next time.
+
+The matching is covered by tests with known answers in `lambda/matching.test.mjs`. Run them with `npm test` (after `npm install` in both the root and `lambda/`).
 
 ### When things go wrong
 
@@ -105,5 +109,6 @@ aws lambda update-function-code --function-name syncwave-migration-worker --zip-
 
 - One playlist per job.
 - Spotify refresh tokens are stored on the job record so the worker can act for the user. They should be encrypted, or deleted when the job finishes.
-- Matching relies on the "Artist - Song" title layout. Titles without it are searched by title alone and match less often.
+- When neither the title nor the channel names the artist, matching relies on the title and duration alone, so it's stricter and finds fewer songs.
+- The scoring weights and thresholds were tuned by hand. The tests check known cases, but accuracy across real playlists hasn't been measured on a labelled set.
 - Mix, Liked Videos and Watch Later playlists can't be read with an API key.
